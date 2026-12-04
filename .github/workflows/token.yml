@@ -3,12 +3,13 @@ name: token
 on:
   workflow_dispatch:
 
-permissions:
-  contents: read
-  id-token: write
+permissions: {}
 
 jobs:
   token:
+    permissions:
+      contents: read
+      id-token: write
     strategy:
       matrix:
         num: [1, 2, 3]
