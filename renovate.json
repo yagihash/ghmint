@@ -48,5 +48,17 @@
         "google.golang.org{/,}**"
       ]
     }
+  ],
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "Update the upx version pinned in the Dockerfile",
+      "managerFilePatterns": [
+        "/(^|/)Dockerfile$/"
+      ],
+      "matchStrings": [
+        "# renovate: datasource=(?<datasource>\\S+) depName=(?<depName>\\S+) extractVersion=(?<extractVersion>\\S+)\\nARG UPX_VERSION=(?<currentValue>\\S+)"
+      ]
+    }
   ]
 }

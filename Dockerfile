@@ -4,7 +4,16 @@ WORKDIR /app
 COPY go.mod go.sum ./
 RUN go mod download
 
-RUN apk add --no-cache upx
+# renovate: datasource=github-releases depName=upx/upx extractVersion=^v(?<version>.+)$
+ARG UPX_VERSION=5.3.1
+RUN set -eu; \
+    case "$(uname -m)" in \
+      x86_64) arch=amd64 ;; \
+      aarch64) arch=arm64 ;; \
+      *) echo "unsupported arch: $(uname -m)" >&2; exit 1 ;; \
+    esac; \
+    wget -qO- "https://github.com/upx/upx/releases/download/v${UPX_VERSION}/upx-${UPX_VERSION}-${arch}_linux.tar.xz" \
+      | tar -xJ -C /usr/local/bin --strip-components=1 "upx-${UPX_VERSION}-${arch}_linux/upx"
 
 COPY . .
 RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /ghmint ./cmd/ghmint
