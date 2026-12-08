@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/yagihash/ghmint/internal/regocaps"
 	"github.com/yagihash/ghmint/pkg/installation"
 	"github.com/yagihash/ghmint/pkg/policystore"
 )
@@ -105,6 +106,9 @@ func (r *RepoPolicyStore) Fetch(ctx context.Context, scope, policy string) ([]by
 			r.cache.setNotFound(cacheKey, err)
 		}
 		return nil, err
+	}
+	if len(content) > regocaps.MaxPolicyBytes {
+		return nil, fmt.Errorf("policy file is %d bytes; the limit is %d", len(content), regocaps.MaxPolicyBytes)
 	}
 
 	r.cache.set(cacheKey, content)

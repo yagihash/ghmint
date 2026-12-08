@@ -232,6 +232,10 @@ allow if {
 }
 ```
 
+Policy files are limited to 64 KiB.
+
+> **Note:** the pull request check (`POST /webhook`) never evaluates a policy. It reads `permissions` and `app` from the source, so it can only check them when they are written as constants (conditional rules are fine). A value built with references, function calls or comprehensions gets a warning instead and is checked only when a token is requested.
+
 `input` contains all OIDC token claims (`sub`, `iss`, `repository`, `ref`, `workflow`, etc.).
 
 ## Using as a library

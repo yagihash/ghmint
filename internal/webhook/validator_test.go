@@ -1,6 +1,8 @@
 package webhook
 
 import (
+	"fmt"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -161,7 +163,10 @@ allow if input.repository == "yagihash/app"
 		{"explicit default app", "app := \"default\"\n", "", false},
 		{"unregistered app", "app := \"nope\"\n", `app "nope" is not a registered GitHub App`, false},
 		{"non-string app", "app := 1\n", "app must be a string", false},
-		{"input-dependent app is only warned about", "app := \"extra\" if input.repository == \"yagihash/app\"\napp := \"default\" if input.repository != \"yagihash/app\"\n", "", true},
+		{"conditional constant apps are each checked", "app := \"extra\" if input.repository == \"yagihash/app\"\napp := \"default\" if input.repository != \"yagihash/app\"\n", "", false},
+		{"conditional unregistered app", "app := \"extra\" if input.repository == \"yagihash/app\"\napp := \"nope\" if input.repository != \"yagihash/app\"\n", `app "nope" is not a registered GitHub App`, false},
+		{"unregistered app in else branch", "app := \"extra\" if {\n\tinput.repository == \"yagihash/app\"\n} else := \"nope\"\n", `app "nope" is not a registered GitHub App`, false},
+		{"computed app is only warned about", "app := input.app_name\n", "", true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -177,5 +182,74 @@ allow if input.repository == "yagihash/app"
 				t.Errorf("warnings = %v, wantWarning = %v", result.Warnings, tt.wantWarning)
 			}
 		})
+	}
+}
+
+func TestValidateRegoFile_PermissionsFromAST(t *testing.T) {
+	base := `package ghmint
+
+issuer := "https://token.actions.githubusercontent.com"
+allow if input.repository == "yagihash/app"
+`
+	tests := []struct {
+		name        string
+		permissions string
+		wantError   string // substring; empty means no error expected
+		wantWarning bool
+	}{
+		{"conditional constants are each checked", "permissions := {\"contents\": \"write\"} if input.ref == \"refs/heads/main\"\npermissions := {\"contents\": \"read\"} if input.ref != \"refs/heads/main\"\n", "", false},
+		{"conditional constant with unknown key", "permissions := {\"contents\": \"read\"} if input.ref == \"refs/heads/main\"\npermissions := {\"nonexistent\": \"read\"} if input.ref != \"refs/heads/main\"\n", "nonexistent", false},
+		{"non-object", "permissions := \"contents\"\n", "permissions must be an object", false},
+		{"non-string value", "permissions := {\"contents\": 1}\n", "value must be a string", false},
+		{"reference to another rule is only warned about", "base := {\"contents\": \"read\"}\npermissions := base\n", "", true},
+		{"reference to input is only warned about", "permissions := {\"contents\": input.level}\n", "", true},
+		{"function call is only warned about", "permissions := object.union({\"contents\": \"read\"}, {\"issues\": \"read\"})\n", "", true},
+		{"comprehension is only warned about", "permissions := {k: \"read\" | some k in [\"contents\"]}\n", "", true},
+		{"partial rule is only warned about", "permissions[\"contents\"] := \"read\"\n", "", true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := validateRegoFile("policy.rego", []byte(base+tt.permissions), true, testApps)
+			if tt.wantError == "" {
+				if len(result.Errors) != 0 {
+					t.Errorf("expected no errors, got %v", result.Errors)
+				}
+			} else if !containsError(result, tt.wantError) {
+				t.Errorf("expected error containing %q, got %v", tt.wantError, result.Errors)
+			}
+			if tt.wantWarning != (len(result.Warnings) > 0) {
+				t.Errorf("warnings = %v, wantWarning = %v", result.Warnings, tt.wantWarning)
+			}
+		})
+	}
+}
+
+// Validation must not evaluate the policy: a pull request can carry Rego that
+// allocates far more memory than its size suggests. Each line below multiplies
+// the previous string by 16, so evaluating a6 alone would build a 256 MiB
+// string (and over 1 GiB in total).
+func TestValidateRegoFile_DoesNotEvaluate(t *testing.T) {
+	var b strings.Builder
+	b.WriteString("package ghmint\nissuer := \"x\"\nallow := true\na0 := \"xxxxxxxxxxxxxxxx\"\n")
+	const levels = 6
+	for i := 1; i <= levels; i++ {
+		prev := fmt.Sprintf("a%d", i-1)
+		fmt.Fprintf(&b, "a%d := concat(\"\", [%s])\n", i, strings.TrimSuffix(strings.Repeat(prev+",", 16), ","))
+	}
+	fmt.Fprintf(&b, "permissions := {a%d: \"read\"}\napp := a%d\n", levels, levels)
+
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	result := validateRegoFile("policy.rego", []byte(b.String()), true, testApps)
+	runtime.ReadMemStats(&after)
+
+	if allocated := after.TotalAlloc - before.TotalAlloc; allocated > 64<<20 {
+		t.Errorf("validation allocated %d MiB; the policy must not be evaluated", allocated>>20)
+	}
+	if len(result.Errors) != 0 {
+		t.Errorf("expected no errors, got %v", result.Errors)
+	}
+	if len(result.Warnings) != 2 {
+		t.Errorf("expected warnings for computed permissions and app, got %v", result.Warnings)
 	}
 }

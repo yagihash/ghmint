@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/yagihash/ghmint/internal/regocaps"
 	"github.com/yagihash/ghmint/pkg/installation"
 	"github.com/yagihash/ghmint/pkg/policystore"
 	"github.com/yagihash/ghmint/pkg/signer"
@@ -454,5 +455,15 @@ func TestPolicyCache_Bounded(t *testing.T) {
 	}
 	if n := len(c.entries); n > maxCacheEntries {
 		t.Errorf("cache grew to %d entries, limit is %d", n, maxCacheEntries)
+	}
+}
+
+func TestFetch_OversizedPolicyRejected(t *testing.T) {
+	srv := newMockGitHub(t, []byte(strings.Repeat("#", regocaps.MaxPolicyBytes+1)), nil)
+	defer srv.Close()
+
+	store := newTestStore(t, srv)
+	if _, err := store.Fetch(context.Background(), "org/repo", "policy"); err == nil {
+		t.Fatal("expected error for a policy file over the size limit")
 	}
 }

@@ -2,6 +2,13 @@ package regocaps
 
 import "github.com/open-policy-agent/opa/v1/ast"
 
+// MaxPolicyBytes is the largest policy file ghmint accepts. Policies are a
+// handful of rules; the limit keeps parsing and compiling a file cheap, which
+// matters most for the webhook, where the file comes from an untrusted pull
+// request. The static validator and the policy store share this value so a
+// file that passes validation is also accepted at runtime.
+const MaxPolicyBytes = 64 * 1024
+
 // allowedBuiltins lists OPA built-in functions that policies may use.
 // Side-effectful built-ins (http.send, net.lookup_ip_addr, opa.runtime, etc.) are intentionally absent.
 var allowedBuiltins = map[string]bool{
