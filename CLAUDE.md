@@ -30,7 +30,7 @@ OIDC ID Token の検証（署名・`aud`・`exp`・`iat`）はフレームワー
 | `pkg/signer` | `Signer` インターフェース定義のみ |
 | `pkg/signer/kms` | KMS を使った `Signer` 実装（production 用）。`Close()` で gRPC クライアントを解放する |
 | `internal/signer` | ローカル RSA 秘密鍵を使った `Signer` 実装（開発用） |
-| `internal/oidc` | OIDC JWT 検証（署名・`aud`・`exp`・`iat`）、コア・差し替え不可 |
+| `internal/oidc` | OIDC JWT 検証（署名・`aud`・`exp`・`iat`）、コア・差し替え不可。discovery は issuer 単位で直列化し、discovery / JWKS 取得は 10 秒タイムアウト付き |
 | `pkg/verifier` | `Verifier` インターフェース定義 + `DenialError` 型 |
 | `pkg/verifier/rego` | Rego ポリシーを使った `Verifier` 実装。評価は 5 秒タイムアウト付き |
 | `pkg/policystore` | `PolicyStore` インターフェース定義のみ |
@@ -65,7 +65,19 @@ main.go が組み立てる実装:
 |---|---|---|---|
 | installation ID | `owner` | 60 分 | GitHub App installation の数値 ID |
 | plain token | `owner` | `expires_at` - 5 分 | policystore・webhook 用の汎用 API トークン |
+| installation 無し | `owner` | 30 秒 | `/users/{owner}/installation` の 404 を記憶するネガティブキャッシュ |
 | policy content | `repo:path` | 60 秒 | Rego ファイルのバイト列（`pkg/policystore/github` が管理） |
+| policy 無し | `repo:path` | 30 秒 | Contents API の 404 を記憶するネガティブキャッシュ（`pkg/policystore/github` が管理） |
+
+`owner` / `repo` は呼び出し側が任意に指定できるため、キャッシュは次の方針で守る:
+
+- キーの `owner` / `repo` は小文字に正規化する（GitHub の名前は大文字小文字を区別しない）
+- 各マップは 1024 エントリを上限とし、超える場合は期限切れ → 任意のエントリの順に削除する
+- 404 は 30 秒だけ記憶し、存在しない owner・ポリシー名の連打で GitHub API のレート制限を消費させない。5xx やネットワークエラーは記憶しない
+
+#### 内部用 plain token の権限
+
+`TokenForOwner` が返す plain token は `installation.WithTokenPermissions` で権限を絞れる。リファレンス実装（`main.go`）は `default` App に `contents: read` を指定し、webhook 有効時のみ `checks: write` と `pull_requests: read` を加える。GitHub は App が持たない権限の要求を拒否するため、`default` App にはこれらの権限が必要。オプション未指定時は App の全権限（ライブラリ利用時の後方互換）。
 
 コールドキャッシュ時も JWT 署名（KMS 呼び出し）は1回のみ（installation ID 取得とトークン発行で同一 JWT を再利用）。
 
@@ -166,6 +178,8 @@ Content-Type: application/json
 
 403 はポリシーが deny した場合だけでなく、ポリシーが存在しない・Rego 構文エラー・必須ルール欠如・`scope=org/repo` なのに `repositories` が defined など、ポリシー起因のあらゆる失敗に統一して使う。
 任意の OIDC プロバイダーを受け入れる設計上、有効なトークン保持者がポリシーの存在を列挙できてしまう問題への対策。詳細はサーバーログで確認する。
+
+`DenialError.Upstream` は GitHub 側の障害（5xx・ネットワークエラー・認証失敗など）でのみ `true` になり、error レベルで記録する。App が未インストールの owner（404）やポリシーファイル無し（404）は呼び出し側が任意に起こせるため、通常の deny として warn レベルで記録する。
 
 実装上は `Verifier.Verify` が `*verifier.DenialError` を返した場合に 403 を返す。`DenialError` は人間向けの `Reason` フィールドを持ち、サーバーログに記録する。クライアントには理由を開示しない。
 

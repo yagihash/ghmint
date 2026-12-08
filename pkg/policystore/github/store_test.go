@@ -8,16 +8,19 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/yagihash/ghmint/pkg/installation"
+	"github.com/yagihash/ghmint/pkg/policystore"
 	"github.com/yagihash/ghmint/pkg/signer"
 )
 
@@ -348,3 +351,108 @@ func TestFetch_Caches(t *testing.T) {
 
 // suppress unused import warning
 var _ = time.Second
+
+// --- Fetch: cache hardening ---
+
+func TestFetch_NotFoundCached(t *testing.T) {
+	var contentsCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.Contains(r.URL.Path, "/access_tokens"):
+			w.WriteHeader(http.StatusCreated)
+			json.NewEncoder(w).Encode(map[string]any{"token": "tok"})
+		case strings.Contains(r.URL.Path, "/installation"):
+			json.NewEncoder(w).Encode(map[string]any{"id": 1})
+		default:
+			contentsCalls.Add(1)
+			w.WriteHeader(http.StatusNotFound)
+			json.NewEncoder(w).Encode(map[string]string{"message": "Not Found"})
+		}
+	}))
+	defer srv.Close()
+
+	store := newTestStore(t, srv)
+	for range 3 {
+		_, err := store.Fetch(context.Background(), "org/repo", "missing")
+		if err == nil {
+			t.Fatal("expected error for a missing policy")
+		}
+		if errors.Is(err, policystore.ErrUpstream) {
+			t.Errorf("a missing policy must not be reported as an upstream failure: %v", err)
+		}
+	}
+	if n := contentsCalls.Load(); n != 1 {
+		t.Errorf("expected the 404 to be remembered (1 contents call), got %d", n)
+	}
+}
+
+func TestFetch_CacheKeyCaseInsensitive(t *testing.T) {
+	var contentsCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.Contains(r.URL.Path, "/access_tokens"):
+			w.WriteHeader(http.StatusCreated)
+			json.NewEncoder(w).Encode(map[string]any{"token": "tok"})
+		case strings.Contains(r.URL.Path, "/installation"):
+			json.NewEncoder(w).Encode(map[string]any{"id": 1})
+		default:
+			contentsCalls.Add(1)
+			json.NewEncoder(w).Encode(map[string]any{
+				"content":  base64.StdEncoding.EncodeToString([]byte("package ghmint")),
+				"encoding": "base64",
+			})
+		}
+	}))
+	defer srv.Close()
+
+	store := newTestStore(t, srv)
+	for _, scope := range []string{"org/repo", "Org/Repo", "ORG/REPO"} {
+		if _, err := store.Fetch(context.Background(), scope, "policy"); err != nil {
+			t.Fatalf("unexpected error for %q: %v", scope, err)
+		}
+	}
+	if n := contentsCalls.Load(); n != 1 {
+		t.Errorf("expected one contents call shared by all spellings, got %d", n)
+	}
+}
+
+func TestFetch_UpstreamClassification(t *testing.T) {
+	tests := []struct {
+		name         string
+		status       int
+		wantUpstream bool
+	}{
+		{"app not installed on owner", http.StatusNotFound, false},
+		{"github outage", http.StatusBadGateway, true},
+		{"bad app credentials", http.StatusUnauthorized, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(tt.status)
+			}))
+			defer srv.Close()
+
+			store := newTestStore(t, srv)
+			_, err := store.Fetch(context.Background(), "org/repo", "policy")
+			if err == nil {
+				t.Fatal("expected error")
+			}
+			if got := errors.Is(err, policystore.ErrUpstream); got != tt.wantUpstream {
+				t.Errorf("errors.Is(err, ErrUpstream) = %v, want %v (err: %v)", got, tt.wantUpstream, err)
+			}
+		})
+	}
+}
+
+func TestPolicyCache_Bounded(t *testing.T) {
+	c := newPolicyCache()
+	for i := range maxCacheEntries * 2 {
+		c.set(fmt.Sprintf("org/repo-%d:p", i), []byte("x"))
+	}
+	if n := len(c.entries); n > maxCacheEntries {
+		t.Errorf("cache grew to %d entries, limit is %d", n, maxCacheEntries)
+	}
+}

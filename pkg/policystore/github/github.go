@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -21,6 +22,9 @@ const (
 	maxResponseBodyBytes = 1 * 1024 * 1024
 	defaultHTTPTimeout   = 10 * time.Second
 )
+
+// errPolicyNotFound marks a 404 from the Contents API so Fetch can remember it.
+var errPolicyNotFound = errors.New("policy file not found")
 
 var validPolicy = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
 var validScope = regexp.MustCompile(`^[a-zA-Z0-9_.-]+(/[a-zA-Z0-9_.-]+)?$`)
@@ -76,20 +80,30 @@ func (r *RepoPolicyStore) Fetch(ctx context.Context, scope, policy string) ([]by
 	}
 
 	path := fmt.Sprintf(".github/ghmint/%s.rego", policy)
-	cacheKey := repo + ":" + path
+	// GitHub owner and repository names are case-insensitive, so normalize
+	// them to keep one cache entry per repository.
+	cacheKey := strings.ToLower(repo) + ":" + path
 
 	if cached, ok := r.cache.get(cacheKey); ok {
-		return cached, nil
+		return cached.content, cached.err
 	}
 
 	owner, _, _ := strings.Cut(repo, "/")
 	token, err := r.installClient.TokenForOwner(ctx, owner)
 	if err != nil {
+		// A 404 means the App is not installed on this owner. Callers choose
+		// the owner, so that is a property of the request, not an outage.
+		if installation.IsNotFound(err) {
+			return nil, fmt.Errorf("get installation token: %w", err)
+		}
 		return nil, fmt.Errorf("get installation token: %w: %w", policystore.ErrUpstream, err)
 	}
 
 	content, err := r.getFileContent(ctx, token, repo, path)
 	if err != nil {
+		if errors.Is(err, errPolicyNotFound) {
+			r.cache.setNotFound(cacheKey, err)
+		}
 		return nil, err
 	}
 
@@ -125,6 +139,9 @@ func (r *RepoPolicyStore) getFileContent(ctx context.Context, token, repo, path 
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyBytes))
 		if resp.StatusCode >= http.StatusInternalServerError {
 			return nil, fmt.Errorf("github api returned %d: %w: %s", resp.StatusCode, policystore.ErrUpstream, string(body))
+		}
+		if resp.StatusCode == http.StatusNotFound {
+			return nil, fmt.Errorf("github api returned %d: %w: %s", resp.StatusCode, errPolicyNotFound, string(body))
 		}
 		return nil, fmt.Errorf("github api returned %d: %s", resp.StatusCode, string(body))
 	}
