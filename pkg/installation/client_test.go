@@ -7,10 +7,15 @@ import (
 	"crypto/rsa"
 	"crypto/sha256"
 	"encoding/json"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -318,5 +323,216 @@ func TestTokenForOwner_Cached(t *testing.T) {
 	if calls > 2 {
 		// First call: GET installation + POST access_tokens. Subsequent calls: cached.
 		t.Errorf("expected at most 2 API calls, got %d", calls)
+	}
+}
+
+func TestTokenForOwner_OwnerCaseInsensitiveCache(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		installationHandler(1, map[string]any{
+			"token":      "ghs_x",
+			"expires_at": time.Now().Add(time.Hour).UTC().Format(time.RFC3339),
+		})(w, r)
+	}))
+	defer srv.Close()
+
+	c := newTestClient(t, srv)
+	for _, owner := range []string{"myorg", "MyOrg", "MYORG"} {
+		if _, err := c.TokenForOwner(context.Background(), owner); err != nil {
+			t.Fatalf("unexpected error for %q: %v", owner, err)
+		}
+	}
+	if n := calls.Load(); n != 2 {
+		t.Errorf("expected 2 API calls shared by all spellings, got %d", n)
+	}
+}
+
+func TestTokenForOwner_NotFoundCached(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusNotFound)
+		w.Write([]byte(`{"message":"Not Found"}`))
+	}))
+	defer srv.Close()
+
+	c := newTestClient(t, srv)
+	for range 3 {
+		_, err := c.TokenForOwner(context.Background(), "nobody")
+		if !IsNotFound(err) {
+			t.Fatalf("expected a not-found error, got %v", err)
+		}
+	}
+	if n := calls.Load(); n != 1 {
+		t.Errorf("expected the 404 to be remembered (1 API call), got %d", n)
+	}
+}
+
+func TestTokenForOwner_ServerErrorNotCached(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer srv.Close()
+
+	c := newTestClient(t, srv)
+	for range 2 {
+		_, err := c.TokenForOwner(context.Background(), "myorg")
+		if err == nil || IsNotFound(err) {
+			t.Fatalf("expected a non-404 error, got %v", err)
+		}
+	}
+	if n := calls.Load(); n != 2 {
+		t.Errorf("expected a 5xx not to be cached (2 API calls), got %d", n)
+	}
+}
+
+func TestTokenForOwner_Permissions(t *testing.T) {
+	tests := []struct {
+		name  string
+		perms map[string]string
+		want  string
+	}{
+		{"unrestricted by default", nil, `{}`},
+		{"restricted", map[string]string{"contents": "read"}, `{"permissions":{"contents":"read"}}`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var got string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPost {
+					b, _ := io.ReadAll(r.Body)
+					got = string(b)
+				}
+				installationHandler(1, map[string]any{"token": "ghs_x"})(w, r)
+			}))
+			defer srv.Close()
+
+			u, _ := url.Parse(srv.URL)
+			key, err := rsa.GenerateKey(rand.Reader, 2048)
+			if err != nil {
+				t.Fatal(err)
+			}
+			c := New("app-123", &testSigner{key: key},
+				WithHTTPClient(&http.Client{Transport: &redirectTransport{target: u}}),
+				WithTokenPermissions(tt.perms))
+			if _, err := c.TokenForOwner(context.Background(), "myorg"); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got != tt.want {
+				t.Errorf("access_tokens body = %s, want %s", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestCache_Bounded(t *testing.T) {
+	c := newCache()
+	for i := range maxCacheEntries * 2 {
+		owner := fmt.Sprintf("owner-%d", i)
+		c.setInstallID(owner, int64(i))
+		c.setToken(owner, "tok", time.Now().Add(time.Hour))
+		c.setNotFound(owner)
+	}
+	if n := len(c.installIDs); n > maxCacheEntries {
+		t.Errorf("installIDs grew to %d entries, limit is %d", n, maxCacheEntries)
+	}
+	if n := len(c.installToks); n > maxCacheEntries {
+		t.Errorf("installToks grew to %d entries, limit is %d", n, maxCacheEntries)
+	}
+	if n := len(c.notFound); n > maxCacheEntries {
+		t.Errorf("notFound grew to %d entries, limit is %d", n, maxCacheEntries)
+	}
+}
+
+// IssueToken must not trust a cached owner -> installation mapping: after an
+// account rename the name can belong to a different account.
+func TestIssueToken_InstallationLookedUpEveryTime(t *testing.T) {
+	var installID atomic.Int64
+	installID.Store(1)
+	var gotInstallPaths []string
+	var mu sync.Mutex
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/access_tokens"):
+			mu.Lock()
+			gotInstallPaths = append(gotInstallPaths, r.URL.Path)
+			mu.Unlock()
+			w.WriteHeader(http.StatusCreated)
+			json.NewEncoder(w).Encode(map[string]any{
+				"token":      "ghs_x",
+				"expires_at": time.Now().Add(time.Hour).UTC().Format(time.RFC3339),
+			})
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/installation"):
+			json.NewEncoder(w).Encode(map[string]any{"id": installID.Load()})
+		}
+	}))
+	defer srv.Close()
+
+	c := newTestClient(t, srv)
+	ctx := context.Background()
+	perms := map[string]string{"contents": "read"}
+
+	// Warm the cache through the internal path, then issue.
+	if _, err := c.TokenForOwner(ctx, "myorg"); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if _, err := c.IssueToken(ctx, "myorg", perms, nil); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	// The name now resolves to a different installation.
+	installID.Store(2)
+	if _, err := c.IssueToken(ctx, "myorg", perms, nil); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	want := []string{
+		"/app/installations/1/access_tokens", // TokenForOwner
+		"/app/installations/1/access_tokens", // first IssueToken
+		"/app/installations/2/access_tokens", // second IssueToken sees the change
+	}
+	if !slices.Equal(gotInstallPaths, want) {
+		t.Errorf("access_tokens requests = %v, want %v", gotInstallPaths, want)
+	}
+	if _, ok := c.cache.getToken("myorg"); ok {
+		t.Error("expected the cached internal token to be dropped when the installation changed")
+	}
+}
+
+func TestIssueToken_NotFoundDropsCachedOwner(t *testing.T) {
+	var gone atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if gone.Load() && r.Method == http.MethodGet {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		installationHandler(1, map[string]any{
+			"token":      "ghs_x",
+			"expires_at": time.Now().Add(time.Hour).UTC().Format(time.RFC3339),
+		})(w, r)
+	}))
+	defer srv.Close()
+
+	c := newTestClient(t, srv)
+	ctx := context.Background()
+	if _, err := c.TokenForOwner(ctx, "myorg"); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	gone.Store(true)
+	if _, err := c.IssueToken(ctx, "myorg", map[string]string{"contents": "read"}, nil); !IsNotFound(err) {
+		t.Fatalf("expected a not-found error, got %v", err)
+	}
+	if _, ok := c.cache.getToken("myorg"); ok {
+		t.Error("expected the cached internal token to be dropped")
+	}
+	if _, ok := c.cache.getInstallID("myorg"); ok {
+		t.Error("expected the cached installation ID to be dropped")
 	}
 }

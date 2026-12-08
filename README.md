@@ -40,6 +40,7 @@ Policies live alongside the code they protect — each repository (or organizati
 ### Prerequisites
 
 - A [GitHub App](https://docs.github.com/en/apps/creating-github-apps/about-creating-github-apps/about-creating-github-apps) installed on the target organizations/repositories
+  - The `default` App needs the **Contents: read** repository permission to fetch policy files. With `STS_WEBHOOK_SECRET` set it also needs **Checks: write** and **Pull requests: read**. ghmint limits its own internal token to these permissions, and GitHub rejects the request if the App lacks any of them.
 - Google Cloud project with:
   - Cloud KMS asymmetric signing key (RSA 2048, SHA-256) holding the GitHub App private key
   - Cloud Run (or any container runtime)
@@ -230,6 +231,10 @@ allow if {
     input.ref == "refs/heads/main"
 }
 ```
+
+Policy files are limited to 64 KiB.
+
+> **Note:** the pull request check (`POST /webhook`) never evaluates a policy. It reads `permissions` and `app` from the source, so it can only check them when they are written as constants (conditional rules are fine). A value built with references, function calls or comprehensions gets a warning instead and is checked only when a token is requested.
 
 `input` contains all OIDC token claims (`sub`, `iss`, `repository`, `ref`, `workflow`, etc.).
 

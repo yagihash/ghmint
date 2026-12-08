@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"slices"
 	"strings"
@@ -13,17 +14,23 @@ import (
 	"time"
 
 	coreidoidc "github.com/coreos/go-oidc/v3/oidc"
+	"golang.org/x/oauth2"
 )
 
 // maxClockSkew bounds how far a token's iat may lie in the future to
 // tolerate clock drift between this service and the OIDC provider.
 const maxClockSkew = 2 * time.Minute
 
+// httpTimeout bounds each discovery and JWKS request to an OIDC issuer.
+const httpTimeout = 10 * time.Second
+
 type Verifier struct {
 	audience       string
 	allowedIssuers []string // nil or empty means all issuers are allowed
+	httpClient     *http.Client
 	mu             sync.RWMutex
 	providers      map[string]*coreidoidc.Provider
+	discovering    map[string]*sync.Mutex // per-issuer discovery locks
 }
 
 // New creates a new Verifier.
@@ -43,7 +50,9 @@ func New(audience string, allowedIssuers []string) *Verifier {
 	return &Verifier{
 		audience:       audience,
 		allowedIssuers: allowedIssuers,
+		httpClient:     &http.Client{Timeout: httpTimeout},
 		providers:      make(map[string]*coreidoidc.Provider),
+		discovering:    make(map[string]*sync.Mutex),
 	}
 }
 
@@ -103,6 +112,9 @@ func parseUnsafe(rawToken string) (jwtHeader, preVerifyClaims, error) {
 	return header, claims, nil
 }
 
+// provider returns the cached OIDC provider for issuer, discovering it on
+// first use. Discovery is serialized per issuer only, so a slow or failing
+// issuer does not block verification of tokens from the others.
 func (v *Verifier) provider(ctx context.Context, issuer string) (*coreidoidc.Provider, error) {
 	v.mu.RLock()
 	p, ok := v.providers[issuer]
@@ -112,18 +124,44 @@ func (v *Verifier) provider(ctx context.Context, issuer string) (*coreidoidc.Pro
 	}
 
 	v.mu.Lock()
-	defer v.mu.Unlock()
+	d, ok := v.discovering[issuer]
+	if !ok {
+		d = &sync.Mutex{}
+		v.discovering[issuer] = d
+	}
+	v.mu.Unlock()
 
-	// double-checked: another goroutine may have populated the cache while we waited for the write lock
-	if p, ok := v.providers[issuer]; ok {
+	d.Lock()
+	defer d.Unlock()
+
+	// Another goroutine may have finished discovery while we waited.
+	v.mu.RLock()
+	p, ok = v.providers[issuer]
+	v.mu.RUnlock()
+	if ok {
 		return p, nil
 	}
 
+	// go-oidc keeps the client found in ctx for later JWKS refreshes, which
+	// run detached from any request context. Without a timeout an issuer
+	// that stops responding would stall those refreshes forever.
+	if ctx.Value(oauth2.HTTPClient) == nil {
+		ctx = coreidoidc.ClientContext(ctx, v.httpClient)
+	}
+
 	p, err := coreidoidc.NewProvider(ctx, issuer)
+
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	// Drop the per-issuer lock either way: on success the provider cache
+	// answers from now on, and on failure keeping it would let arbitrary
+	// issuers (when no allow-list is set) grow the map without bound.
+	if v.discovering[issuer] == d {
+		delete(v.discovering, issuer)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("failed to discover OIDC provider for issuer %q: %w", issuer, err)
 	}
-
 	v.providers[issuer] = p
 	return p, nil
 }

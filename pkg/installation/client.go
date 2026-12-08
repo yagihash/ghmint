@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -30,6 +31,25 @@ type IssueResult struct {
 	Repositories []string
 }
 
+// APIError is a non-success response from the GitHub API. Callers can use it
+// to tell a request GitHub answered and rejected (e.g. 404 for an owner the
+// App is not installed on) from an outage or a network failure.
+type APIError struct {
+	StatusCode int
+	Message    string
+}
+
+func (e *APIError) Error() string {
+	return fmt.Sprintf("github api returned %d: %s", e.StatusCode, e.Message)
+}
+
+// IsNotFound reports whether err is a GitHub 404, i.e. the App has no
+// installation on the requested owner.
+func IsNotFound(err error) bool {
+	var apiErr *APIError
+	return errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusNotFound
+}
+
 // Client authenticates as a GitHub App and provides installation access tokens.
 // It caches installation IDs (60 min) and plain tokens (expires_at - 5 min).
 // A single Client should be shared across all components to maximize cache reuse.
@@ -38,6 +58,9 @@ type Client struct {
 	signer     signer.Signer
 	httpClient *http.Client
 	cache      *cache
+	// tokenPermissions restricts the token returned by TokenForOwner.
+	// nil requests every permission the App has.
+	tokenPermissions map[string]string
 }
 
 // Option configures a Client.
@@ -46,6 +69,17 @@ type Option func(*Client)
 // WithHTTPClient injects a custom HTTP client (useful in tests).
 func WithHTTPClient(c *http.Client) Option {
 	return func(cl *Client) { cl.httpClient = c }
+}
+
+// WithTokenPermissions restricts the token returned by TokenForOwner to the
+// given permissions (e.g. {"contents": "read"}). That token is only used for
+// the service's own GitHub calls, so it should carry no more than those need.
+// Without this option the token has every permission the App was granted.
+//
+// GitHub rejects a request for a permission the App does not have, so every
+// permission listed here must be granted to the App.
+func WithTokenPermissions(permissions map[string]string) Option {
+	return func(cl *Client) { cl.tokenPermissions = permissions }
 }
 
 // New creates a Client using the given GitHub App ID and RS256 signer.
@@ -74,13 +108,9 @@ func (c *Client) TokenForOwner(ctx context.Context, owner string) (string, error
 		return "", fmt.Errorf("sign jwt: %w", err)
 	}
 
-	id, ok := c.cache.getInstallID(owner)
-	if !ok {
-		id, err = c.installationID(ctx, jwt, owner)
-		if err != nil {
-			return "", fmt.Errorf("get installation id: %w", err)
-		}
-		c.cache.setInstallID(owner, id)
+	id, err := c.resolveInstallationID(ctx, jwt, owner)
+	if err != nil {
+		return "", fmt.Errorf("get installation id: %w", err)
 	}
 
 	token, expiresAt, err := c.installationToken(ctx, jwt, id)
@@ -114,16 +144,44 @@ func (c *Client) IssueToken(ctx context.Context, owner string, permissions map[s
 		return IssueResult{}, fmt.Errorf("sign jwt: %w", err)
 	}
 
-	id, ok := c.cache.getInstallID(owner)
-	if !ok {
-		id, err = c.installationID(ctx, jwt, owner)
-		if err != nil {
-			return IssueResult{}, fmt.Errorf("get installation id: %w", err)
+	// Look the installation up on every issuance instead of trusting the
+	// cache. The cache maps an owner *name* to an installation, and names can
+	// change hands: if an account is renamed and someone else takes the old
+	// name, a cached ID would still point at the original account, and a
+	// policy served from the new holder's repository could mint a token for
+	// it. The cache is still used for the service's own calls.
+	id, err := c.installationID(ctx, jwt, owner)
+	if err != nil {
+		if IsNotFound(err) {
+			c.cache.forgetOwner(owner)
+			c.cache.setNotFound(owner)
 		}
-		c.cache.setInstallID(owner, id)
+		return IssueResult{}, fmt.Errorf("get installation id: %w", err)
 	}
+	c.cache.refreshInstallID(owner, id)
 
 	return c.issueToken(ctx, jwt, id, permissions, repositories)
+}
+
+// resolveInstallationID returns the installation ID for owner, from cache
+// when possible. A 404 is remembered briefly so repeated requests for an
+// owner without an installation do not each reach GitHub.
+func (c *Client) resolveInstallationID(ctx context.Context, jwt, owner string) (int64, error) {
+	if id, ok := c.cache.getInstallID(owner); ok {
+		return id, nil
+	}
+	if c.cache.isNotFound(owner) {
+		return 0, &APIError{StatusCode: http.StatusNotFound, Message: "no installation for owner (cached)"}
+	}
+	id, err := c.installationID(ctx, jwt, owner)
+	if err != nil {
+		if IsNotFound(err) {
+			c.cache.setNotFound(owner)
+		}
+		return 0, err
+	}
+	c.cache.setInstallID(owner, id)
+	return id, nil
 }
 
 // signJWT returns a signed App JWT, reusing a cached one until it is close
@@ -170,7 +228,7 @@ func (c *Client) installationID(ctx context.Context, jwt, owner string) (int64, 
 
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyBytes))
-		return 0, fmt.Errorf("github api returned %d: %s", resp.StatusCode, string(body))
+		return 0, &APIError{StatusCode: resp.StatusCode, Message: string(body)}
 	}
 
 	var result struct {
@@ -183,8 +241,15 @@ func (c *Client) installationID(ctx context.Context, jwt, owner string) (int64, 
 }
 
 func (c *Client) installationToken(ctx context.Context, jwt string, installID int64) (string, time.Time, error) {
+	bodyBytes, err := json.Marshal(struct {
+		Permissions map[string]string `json:"permissions,omitempty"`
+	}{Permissions: c.tokenPermissions})
+	if err != nil {
+		return "", time.Time{}, fmt.Errorf("marshal request body: %w", err)
+	}
+
 	reqURL := fmt.Sprintf("https://api.github.com/app/installations/%d/access_tokens", installID)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, reqURL, strings.NewReader("{}"))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, reqURL, bytes.NewReader(bodyBytes))
 	if err != nil {
 		return "", time.Time{}, fmt.Errorf("build request: %w", err)
 	}
@@ -199,7 +264,7 @@ func (c *Client) installationToken(ctx context.Context, jwt string, installID in
 
 	if resp.StatusCode != http.StatusCreated {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyBytes))
-		return "", time.Time{}, fmt.Errorf("github api returned %d: %s", resp.StatusCode, string(body))
+		return "", time.Time{}, &APIError{StatusCode: resp.StatusCode, Message: string(body)}
 	}
 
 	var result struct {
@@ -263,7 +328,7 @@ func (c *Client) issueToken(ctx context.Context, jwt string, installID int64, pe
 			Message string `json:"message"`
 		}
 		json.NewDecoder(io.LimitReader(resp.Body, maxErrorBodyBytes)).Decode(&errBody)
-		return IssueResult{}, fmt.Errorf("github api returned %d: %s", resp.StatusCode, errBody.Message)
+		return IssueResult{}, &APIError{StatusCode: resp.StatusCode, Message: errBody.Message}
 	}
 
 	var result struct {
