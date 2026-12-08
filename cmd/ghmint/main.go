@@ -55,7 +55,19 @@ func realMain() int {
 				log.WarnContext(ctx, "failed to close kms signer", "app", name, "error", err)
 			}
 		}(a.Name)
-		clients[a.Name] = installation.New(a.AppID, signer)
+		var opts []installation.Option
+		if a.Name == verifier.DefaultApp {
+			// Only the "default" App makes GitHub calls of its own (policy
+			// files, and check runs when the webhook is enabled), so its
+			// internal token is limited to what those calls need.
+			perms := map[string]string{"contents": "read"}
+			if cfg.WebhookSecret != "" {
+				perms["checks"] = "write"
+				perms["pull_requests"] = "read"
+			}
+			opts = append(opts, installation.WithTokenPermissions(perms))
+		}
+		clients[a.Name] = installation.New(a.AppID, signer, opts...)
 	}
 
 	// The "default" App fetches policy files and handles webhooks; the other

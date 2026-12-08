@@ -3,14 +3,11 @@
 package webhook
 
 import (
-	"context"
 	"fmt"
 	"regexp"
 	"slices"
-	"time"
 
 	"github.com/open-policy-agent/opa/v1/ast"
-	oparego "github.com/open-policy-agent/opa/v1/rego"
 	"github.com/yagihash/ghmint/internal/regocaps"
 )
 
@@ -31,6 +28,11 @@ type Finding struct {
 }
 
 // validateRegoFile performs static validation of a Rego policy file.
+//
+// The file comes from a pull request and is untrusted, so it is parsed and
+// compiled but never evaluated: evaluation has no memory bound, and a few
+// hundred bytes of Rego can allocate gigabytes. Rule values are read from the
+// AST instead, which only works for values written as constants.
 // isOrgRepo must be true when the file lives in a repository other than ".github",
 // indicating callers will invoke this policy with org/repo scope.
 // apps lists the registered App names that the "app" rule may select.
@@ -94,58 +96,72 @@ func validateRegoFile(filename string, content []byte, isOrgRepo bool, apps []st
 		}
 	}
 
-	if _, hasPerm := ruleLines["permissions"]; hasPerm {
-		result = validatePermissionsKV(filename, content, ruleLines["permissions"], result)
-	}
-
-	if line, hasApp := ruleLines["app"]; hasApp {
-		result = validateApp(filename, content, line, apps, result)
-	}
+	result = validatePermissionsKV(module, result)
+	result = validateApp(module, apps, result)
 
 	return result
 }
 
-// validateApp checks that the "app" rule names a registered GitHub App.
-// Like validatePermissionsKV it evaluates with empty input, so an input-dependent
-// app is only warned about; the runtime check in the STS is authoritative.
-func validateApp(filename string, content []byte, appLine int, apps []string, result ValidationResult) ValidationResult {
-	evalCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
+// rulesNamed returns every rule of the module that defines name, including
+// the branches of else chains.
+func rulesNamed(module *ast.Module, name string) []*ast.Rule {
+	var rules []*ast.Rule
+	for _, rule := range module.Rules {
+		ref := rule.Head.Ref()
+		if len(ref) == 0 || ref[0].Value.Compare(ast.Var(name)) != 0 {
+			continue
+		}
+		for r := rule; r != nil; r = r.Else {
+			rules = append(rules, r)
+		}
+	}
+	return rules
+}
 
-	rs, err := oparego.New(
-		oparego.Query("data.ghmint.app"),
-		oparego.Module(filename, string(content)),
-		oparego.Input(map[string]any{}),
-		oparego.Capabilities(regocaps.SafeCapabilities()),
-	).Eval(evalCtx)
+// constantValue returns the value a rule assigns when it is written as a
+// constant (e.g. `permissions := {"contents": "read"}`), whether or not the
+// rule has a condition. It reports false for anything that would need
+// evaluation: references to input or other rules, function calls,
+// comprehensions, and partial rules such as `permissions[k] := v`.
+func constantValue(rule *ast.Rule) (any, bool) {
+	if len(rule.Head.Ref()) != 1 || rule.Head.Key != nil || rule.Head.Value == nil {
+		return nil, false
+	}
+	v, err := ast.JSON(rule.Head.Value.Value)
 	if err != nil {
-		result.Warnings = append(result.Warnings, Finding{
-			Line:    appLine,
-			Message: fmt.Sprintf("could not evaluate app for validation: %v", err),
-		})
-		return result
+		return nil, false
 	}
-	if len(rs) == 0 || len(rs[0].Expressions) == 0 {
-		result.Warnings = append(result.Warnings, Finding{
-			Line:    appLine,
-			Message: "app could not be statically evaluated (possibly input-dependent); registered-name validation skipped",
-		})
-		return result
-	}
+	return v, true
+}
 
-	name, ok := rs[0].Expressions[0].Value.(string)
-	if !ok {
-		result.Errors = append(result.Errors, Finding{
-			Line:    appLine,
-			Message: fmt.Sprintf("app must be a string, got %T", rs[0].Expressions[0].Value),
-		})
-		return result
-	}
-	if !slices.Contains(apps, name) {
-		result.Errors = append(result.Errors, Finding{
-			Line:    appLine,
-			Message: fmt.Sprintf("app %q is not a registered GitHub App (registered: %v)", name, apps),
-		})
+// validateApp checks that every constant "app" rule names a registered GitHub
+// App. A computed app is only warned about; the runtime check in the STS is
+// authoritative.
+func validateApp(module *ast.Module, apps []string, result ValidationResult) ValidationResult {
+	for _, rule := range rulesNamed(module, "app") {
+		line := rule.Loc().Row
+		v, ok := constantValue(rule)
+		if !ok {
+			result.Warnings = append(result.Warnings, Finding{
+				Line:    line,
+				Message: "app is not a constant; registered-name validation skipped",
+			})
+			continue
+		}
+		name, isStr := v.(string)
+		if !isStr {
+			result.Errors = append(result.Errors, Finding{
+				Line:    line,
+				Message: fmt.Sprintf("app must be a string, got %T", v),
+			})
+			continue
+		}
+		if !slices.Contains(apps, name) {
+			result.Errors = append(result.Errors, Finding{
+				Line:    line,
+				Message: fmt.Sprintf("app %q is not a registered GitHub App (registered: %v)", name, apps),
+			})
+		}
 	}
 	return result
 }
@@ -182,66 +198,52 @@ func compileFindings(filename string, module *ast.Module) []Finding {
 	return findings
 }
 
-func validatePermissionsKV(filename string, content []byte, permLine int, result ValidationResult) ValidationResult {
-	evalCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	// Evaluate with empty input to extract the static permissions object.
-	// If permissions depends on input (e.g. a conditional rule), evaluation returns undefined
-	// and key-value validation is skipped with a warning. This is a known limitation of static
-	// analysis: the runtime Rego evaluator in pkg/verifier/rego is the authoritative check.
-	rs, err := oparego.New(
-		oparego.Query("data.ghmint.permissions"),
-		oparego.Module(filename, string(content)),
-		oparego.Input(map[string]any{}),
-		oparego.Capabilities(regocaps.SafeCapabilities()),
-	).Eval(evalCtx)
-	if err != nil {
-		result.Warnings = append(result.Warnings, Finding{
-			Line:    permLine,
-			Message: fmt.Sprintf("could not evaluate permissions for key-value validation: %v", err),
-		})
-		return result
-	}
-	if len(rs) == 0 || len(rs[0].Expressions) == 0 {
-		result.Warnings = append(result.Warnings, Finding{
-			Line:    permLine,
-			Message: "permissions could not be statically evaluated (possibly input-dependent); key-value validation skipped",
-		})
-		return result
-	}
-
-	perms, ok := rs[0].Expressions[0].Value.(map[string]any)
-	if !ok {
-		result.Errors = append(result.Errors, Finding{
-			Line:    permLine,
-			Message: fmt.Sprintf("permissions must be an object, got %T", rs[0].Expressions[0].Value),
-		})
-		return result
-	}
-
-	for k, v := range perms {
-		allowed, known := validPermissions[k]
-		if !known {
-			result.Errors = append(result.Errors, Finding{
-				Line:    permLine,
-				Message: fmt.Sprintf("unknown GitHub App permission %q", k),
+// validatePermissionsKV checks the keys and values of every constant
+// "permissions" rule against the GitHub App permission list. A computed
+// permissions object is only warned about; the runtime evaluator in
+// pkg/verifier/rego is authoritative and GitHub rejects unknown permissions.
+func validatePermissionsKV(module *ast.Module, result ValidationResult) ValidationResult {
+	for _, rule := range rulesNamed(module, "permissions") {
+		line := rule.Loc().Row
+		v, ok := constantValue(rule)
+		if !ok {
+			result.Warnings = append(result.Warnings, Finding{
+				Line:    line,
+				Message: "permissions is not a constant; key-value validation skipped",
 			})
 			continue
 		}
-		val, isStr := v.(string)
-		if !isStr {
+		perms, isObj := v.(map[string]any)
+		if !isObj {
 			result.Errors = append(result.Errors, Finding{
-				Line:    permLine,
-				Message: fmt.Sprintf("permissions[%q]: value must be a string", k),
+				Line:    line,
+				Message: fmt.Sprintf("permissions must be an object, got %T", v),
 			})
 			continue
 		}
-		if !slices.Contains(allowed, val) {
-			result.Errors = append(result.Errors, Finding{
-				Line:    permLine,
-				Message: fmt.Sprintf("permissions[%q]: value must be one of %v, got %q", k, allowed, val),
-			})
+		for k, val := range perms {
+			allowed, known := validPermissions[k]
+			if !known {
+				result.Errors = append(result.Errors, Finding{
+					Line:    line,
+					Message: fmt.Sprintf("unknown GitHub App permission %q", k),
+				})
+				continue
+			}
+			str, isStr := val.(string)
+			if !isStr {
+				result.Errors = append(result.Errors, Finding{
+					Line:    line,
+					Message: fmt.Sprintf("permissions[%q]: value must be a string", k),
+				})
+				continue
+			}
+			if !slices.Contains(allowed, str) {
+				result.Errors = append(result.Errors, Finding{
+					Line:    line,
+					Message: fmt.Sprintf("permissions[%q]: value must be one of %v, got %q", k, allowed, str),
+				})
+			}
 		}
 	}
 	return result

@@ -13,11 +13,18 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/yagihash/ghmint/internal/regocaps"
 	"github.com/yagihash/ghmint/pkg/installation"
 	"github.com/yagihash/ghmint/pkg/logger"
 )
 
-const maxWebhookBodyBytes = 10 * 1024 * 1024
+const (
+	maxWebhookBodyBytes = 10 * 1024 * 1024
+	// maxConcurrentValidations bounds how many pull requests are validated
+	// at once, so a burst of webhook deliveries cannot pile up work in the
+	// process that also serves /token.
+	maxConcurrentValidations = 4
+)
 
 // Handler handles GitHub webhook events and validates Rego policy files via GitHub Checks API.
 type Handler struct {
@@ -27,6 +34,7 @@ type Handler struct {
 	apps          []string
 	gh            *githubClient
 	wg            sync.WaitGroup
+	sem           chan struct{}
 }
 
 // NewHandler creates a Handler using the given installation.Client for GitHub App authentication.
@@ -40,6 +48,7 @@ func NewHandler(ctx context.Context, client *installation.Client, webhookSecret 
 		logger:        log,
 		apps:          apps,
 		gh:            newGithubClient(client),
+		sem:           make(chan struct{}, maxConcurrentValidations),
 	}
 }
 
@@ -106,6 +115,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				log.ErrorContext(ctx, "webhook processing panicked", "panic", r, "stack", string(debug.Stack()))
 			}
 		}()
+		select {
+		case h.sem <- struct{}{}:
+			defer func() { <-h.sem }()
+		case <-ctx.Done():
+			return
+		}
 		if err := h.processValidation(ctx, log, payload); err != nil {
 			log.ErrorContext(ctx, "webhook processing failed", "error", err)
 		}
@@ -170,6 +185,17 @@ func (h *Handler) processValidation(ctx context.Context, log logger.Logger, payl
 				EndLine:         1,
 				AnnotationLevel: "failure",
 				Message:         fmt.Sprintf("could not fetch file: %v", err),
+			})
+			continue
+		}
+
+		if len(content) > regocaps.MaxPolicyBytes {
+			allAnnotations = append(allAnnotations, annotation{
+				Path:            f,
+				StartLine:       1,
+				EndLine:         1,
+				AnnotationLevel: "failure",
+				Message:         fmt.Sprintf("policy file is %d bytes; the limit is %d", len(content), regocaps.MaxPolicyBytes),
 			})
 			continue
 		}
