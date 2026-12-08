@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 
@@ -266,5 +267,57 @@ func TestVerify_HTTPIssuerRejected(t *testing.T) {
 	v := New("aud", nil)
 	if _, err := v.Verify(context.Background(), rawJWT("RS256", "http://issuer.example")); err == nil {
 		t.Fatal("expected error for http issuer, got nil")
+	}
+}
+
+// A stalled issuer must not block verification of tokens from another issuer.
+func TestVerify_SlowIssuerDoesNotBlockOthers(t *testing.T) {
+	release := make(chan struct{})
+	entered := make(chan struct{})
+	var once sync.Once
+	slow := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		once.Do(func() { close(entered) })
+		<-release
+	}))
+	defer slow.Close()
+	defer close(release)
+	slowIssuer := "https://" + slow.Listener.Addr().String()
+
+	key := mustGenerateRSAKey(t)
+	srv := newTestOIDCServer(t, &key.PublicKey)
+	issuer := "https://" + srv.Listener.Addr().String()
+
+	v := New(issuer, nil)
+
+	slowCtx, cancel := context.WithCancel(tlsCtx(t, slow))
+	defer cancel()
+	slowDone := make(chan struct{})
+	go func() {
+		defer close(slowDone)
+		v.Verify(slowCtx, rawJWT("RS256", slowIssuer))
+	}()
+	<-entered // discovery against the slow issuer is now in flight
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := v.Verify(tlsCtx(t, srv), signTestJWT(t, key, issuer, issuer))
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("verification was blocked by another issuer's discovery")
+	}
+
+	cancel()
+	<-slowDone
+	v.mu.RLock()
+	n := len(v.discovering)
+	v.mu.RUnlock()
+	if n != 0 {
+		t.Errorf("expected per-issuer locks to be released, got %d left", n)
 	}
 }
