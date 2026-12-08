@@ -341,4 +341,4 @@ allow if {
 - **実行環境**: Google Cloud Run
 - **ロギング**: Cloud Logging
 - **秘密鍵管理**: Google Cloud KMS（開発時は `internal/signer` の RSA ファイル signer を使用）
-- **コンテナ**: `gcr.io/distroless/static-debian12:nonroot`（UPX 圧縮あり）
+- **コンテナ**: `gcr.io/distroless/static-debian12:nonroot`
