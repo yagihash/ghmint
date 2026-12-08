@@ -79,6 +79,8 @@ main.go が組み立てる実装:
 
 `TokenForOwner` が返す plain token は `installation.WithTokenPermissions` で権限を絞れる。リファレンス実装（`main.go`）は `default` App に `contents: read` を指定し、webhook 有効時のみ `checks: write` と `pull_requests: read` を加える。GitHub は App が持たない権限の要求を拒否するため、`default` App にはこれらの権限が必要。オプション未指定時は App の全権限（ライブラリ利用時の後方互換）。
 
+installation ID のキャッシュは App 自身の内部操作（`TokenForOwner`）でのみ使う。`IssueToken` は毎回 `/users/{owner}/installation` を引き直す（発行ごとに GitHub API 呼び出しが 1 回増える）。キャッシュは owner の「名前」と installation を結び付けるが、アカウント改名後に旧名を第三者が取得すると、キャッシュが旧アカウントの installation を指したまま、新しい名前の持ち主のリポジトリにあるポリシーでトークンが発行されうるため。引き直した結果 ID が変わっていた場合・404 の場合は、その owner の plain token キャッシュも破棄する。
+
 コールドキャッシュ時も JWT 署名（KMS 呼び出し）は1回のみ（installation ID 取得とトークン発行で同一 JWT を再利用）。
 
 #### ユーザー向けトークン発行（`IssueToken`）はキャッシュしない
@@ -222,13 +224,19 @@ OIDC 検証〜ポリシー評価〜トークン発行の共通処理は `pkg/app
 1. Rego 構文チェック（`ast.ParseModule`）
 2. `package ghmint` 宣言の確認
 3. `issuer`・`allow`・`permissions` 必須ルールの存在確認
-4. `permissions` の key-value 検証（OpenAPI spec 由来のリスト、per-permission の allowed values）
+4. `permissions` の key-value 検証（OpenAPI spec 由来のリスト、per-permission の allowed values）。値が定数で書かれたルールのみ対象（条件付きルールや `else` の各分岐も個別に検証）。計算で組み立てる場合は warning
 5. `.github` リポジトリ以外のポリシーで `repositories` ルールが定義されていないかの確認
-6. `regocaps.SafeCapabilities()` でのコンパイルチェック。許可されていない built-in の使用は、関数名を明示した error として報告する（許可リストは秘匿情報ではない）
+6. `app` ルールが登録済みの App 名か（4 と同じく定数のみ対象）
+7. `regocaps.SafeCapabilities()` でのコンパイルチェック。許可されていない built-in の使用は、関数名を明示した error として報告する（許可リストは秘匿情報ではない）
 
 `permissions` の valid な key-value は `tools/gen-permissions` で GitHub REST API OpenAPI spec（`components/schemas/app-permissions`）から生成し、`internal/webhook/permissions_gen.go` に保存する。毎週月曜に `.github/workflows/update-permissions.yml` が自動更新する。
 
 Check Run 名: `ghmint / policy validation`
+
+**PR のポリシーは評価しない**: PR head の Rego は信頼できない入力であり（fork からの PR でも webhook は届く）、評価にはメモリ上限が無く数百バイトの Rego で数 GiB を確保できる。そのため webhook ではパースとコンパイルのみ行い、`permissions`・`app` の値は AST から定数として読む（`ast.JSON`）。`input` や他ルールの参照・関数呼び出し・内包表記・部分ルールは「定数でない」として warning にとどめる（ランタイムの評価が正）。
+
+- ポリシーファイルは `regocaps.MaxPolicyBytes`（64 KiB）まで。超過は check run の failure。`pkg/policystore/github` も同じ上限で拒否する
+- 検証の同時実行数は 4（超過分は待機）
 
 **設定**:
 - `STS_WEBHOOK_SECRET` 環境変数が未設定の場合、`/webhook` ルートは登録されない
@@ -240,7 +248,7 @@ Check Run 名: `ghmint / policy validation`
 - `main.go` が App ごとに KMS Signer と `installation.Client` を作る（キャッシュは App ごとに独立）
 - `default` の Client が policystore・webhook に使われ、`pkg/app` の `Config.Installation` になる。他は `Config.Apps`（`map[string]*installation.Client`、`default` は予約）
 - トークン発行は `Verifier` が返した `Result.App` の Client で行う。未登録なら `server.issue` が `issueDenied` にする（クライアントには理由を出さない）
-- webhook は `default` の App だけで受け、`app` ルールが登録済みの名前かも検証する（静的評価できない場合は warning）
+- webhook は `default` の App だけで受け、`app` ルールが登録済みの名前かも検証する（定数で書かれていない場合は warning）
 - `POST /token` のリクエスト/レスポンス形式は変えない
 
 ## Verifier インターフェース

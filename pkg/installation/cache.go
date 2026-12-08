@@ -97,6 +97,31 @@ func (c *cache) setInstallID(owner string, id int64) {
 	c.installIDs[ownerKey(owner)] = idEntry{id: id, exp: now.Add(installIDTTL)}
 }
 
+// refreshInstallID records a freshly looked-up installation ID. If it differs
+// from the cached one, the owner name now belongs to another installation, so
+// the cached token (issued for the old one) is dropped as well.
+func (c *cache) refreshInstallID(owner string, id int64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	key := ownerKey(owner)
+	now := time.Now()
+	if e, ok := c.installIDs[key]; ok && e.id != id {
+		delete(c.installToks, key)
+	}
+	delete(c.notFound, key)
+	makeRoom(c.installIDs, func(e idEntry) bool { return now.After(e.exp) })
+	c.installIDs[key] = idEntry{id: id, exp: now.Add(installIDTTL)}
+}
+
+// forgetOwner drops the cached installation ID and token for owner.
+func (c *cache) forgetOwner(owner string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	key := ownerKey(owner)
+	delete(c.installIDs, key)
+	delete(c.installToks, key)
+}
+
 func (c *cache) getToken(owner string) (string, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()

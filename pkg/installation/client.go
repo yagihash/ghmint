@@ -144,10 +144,21 @@ func (c *Client) IssueToken(ctx context.Context, owner string, permissions map[s
 		return IssueResult{}, fmt.Errorf("sign jwt: %w", err)
 	}
 
-	id, err := c.resolveInstallationID(ctx, jwt, owner)
+	// Look the installation up on every issuance instead of trusting the
+	// cache. The cache maps an owner *name* to an installation, and names can
+	// change hands: if an account is renamed and someone else takes the old
+	// name, a cached ID would still point at the original account, and a
+	// policy served from the new holder's repository could mint a token for
+	// it. The cache is still used for the service's own calls.
+	id, err := c.installationID(ctx, jwt, owner)
 	if err != nil {
+		if IsNotFound(err) {
+			c.cache.forgetOwner(owner)
+			c.cache.setNotFound(owner)
+		}
 		return IssueResult{}, fmt.Errorf("get installation id: %w", err)
 	}
+	c.cache.refreshInstallID(owner, id)
 
 	return c.issueToken(ctx, jwt, id, permissions, repositories)
 }
