@@ -5,6 +5,25 @@
   ],
   "packageRules": [
     {
+      "description": "Update the Go toolchain (go.mod, mise.toml, Dockerfile, setup-go) in a single PR to keep versions consistent",
+      "groupName": "Go toolchain",
+      "matchManagers": [
+        "gomod",
+        "mise",
+        "dockerfile",
+        "github-actions"
+      ],
+      "matchDepNames": [
+        "go",
+        "golang"
+      ],
+      "matchDatasources": [
+        "golang-version",
+        "docker"
+      ],
+      "separateMajorMinor": false
+    },
+    {
       "description": "Group Google Cloud SDK updates together",
       "groupName": "Google Cloud SDK",
       "matchUpdateTypes": [
