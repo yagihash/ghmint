@@ -23,6 +23,10 @@ func FuzzValidators(f *testing.F) {
 		{"owner", "p p"},
 		{"owner", "p\x00"},
 		{"owner\n", "p"},
+		{".", "p"},
+		{"./repo", "p"},
+		{"owner/.", "p"},
+		{"my.org/.github", "p"},
 	}
 	for _, s := range seeds {
 		f.Add(s.scope, s.policy)
@@ -35,7 +39,7 @@ func FuzzValidators(f *testing.F) {
 			}
 		}()
 
-		scopeOK := validScope.MatchString(scope) && !strings.Contains(scope, "..")
+		scopeOK := isValidScope(scope)
 		policyOK := validPolicy.MatchString(policy)
 
 		if scopeOK {
@@ -49,6 +53,11 @@ func FuzzValidators(f *testing.F) {
 						continue
 					}
 					t.Fatalf("scope %q passed validation but contains %q", scope, bad)
+				}
+			}
+			for seg := range strings.SplitSeq(scope, "/") {
+				if seg == "." {
+					t.Fatalf("scope %q passed validation but has a \".\" segment", scope)
 				}
 			}
 		}
