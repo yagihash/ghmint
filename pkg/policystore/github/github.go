@@ -30,6 +30,23 @@ var errPolicyNotFound = errors.New("policy file not found")
 var validPolicy = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
 var validScope = regexp.MustCompile(`^[a-zA-Z0-9_.-]+(/[a-zA-Z0-9_.-]+)?$`)
 
+// isValidScope reports whether scope is safe to place in a GitHub API URL
+// path. Besides the character set and the owner[/repo] shape, it rejects
+// any ".." (which also covers a ".." segment) and segments that are only
+// ".", since "/repos/./repo" or "/users/./installation" could be resolved to
+// a different path than the one the owner and repo were meant to name.
+func isValidScope(scope string) bool {
+	if !validScope.MatchString(scope) || strings.Contains(scope, "..") {
+		return false
+	}
+	for seg := range strings.SplitSeq(scope, "/") {
+		if seg == "." {
+			return false
+		}
+	}
+	return true
+}
+
 // Option configures RepoPolicyStore.
 type Option func(*RepoPolicyStore)
 
@@ -65,8 +82,8 @@ func NewRepoPolicyStore(client *installation.Client, opts ...Option) *RepoPolicy
 }
 
 func (r *RepoPolicyStore) Fetch(ctx context.Context, scope, policy string) ([]byte, error) {
-	if !validScope.MatchString(scope) || strings.Contains(scope, "..") {
-		return nil, fmt.Errorf("invalid scope %q: must match [a-zA-Z0-9_.-]+(/[a-zA-Z0-9_.-]+)?", scope)
+	if !isValidScope(scope) {
+		return nil, fmt.Errorf("invalid scope %q: must match [a-zA-Z0-9_.-]+(/[a-zA-Z0-9_.-]+)?, must not contain \"..\", and no segment may be \".\"", scope)
 	}
 	if !validPolicy.MatchString(policy) {
 		return nil, fmt.Errorf("invalid policy name %q: must match [a-zA-Z0-9_-]+", policy)

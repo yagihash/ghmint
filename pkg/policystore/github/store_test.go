@@ -113,11 +113,26 @@ func TestFetch_InvalidPolicyName(t *testing.T) {
 // --- Fetch: scope validation ---
 
 func TestFetch_InvalidScope(t *testing.T) {
-	cases := []string{"org/repo/../evil", "org/repo/extra", "org?q=1", "org/repo#frag", "org/../evil", "/repo", "", "org/..", "org/."}
+	cases := []string{"org/repo/../evil", "org/repo/extra", "org?q=1", "org/repo#frag", "org/../evil", "/repo", "", "org/..", "org/.", ".", "./repo", "..", "../repo", "org/a..b"}
 	store := newNoNetworkStore(t)
 	for _, scope := range cases {
 		if _, err := store.Fetch(context.Background(), scope, "policy"); err == nil {
 			t.Errorf("expected error for scope %q, got nil", scope)
+		}
+	}
+}
+
+func TestIsValidScope(t *testing.T) {
+	valid := []string{"org", "org/repo", "org/.github", ".github", "my.org", "my.org/my.repo", "org/repo.", "a-b_c/d.e-f"}
+	for _, scope := range valid {
+		if !isValidScope(scope) {
+			t.Errorf("isValidScope(%q) = false, want true", scope)
+		}
+	}
+	invalid := []string{".", "./repo", "org/.", "..", "../repo", "org/..", "org/a..b", "", "/repo", "org/", "org/repo/extra"}
+	for _, scope := range invalid {
+		if isValidScope(scope) {
+			t.Errorf("isValidScope(%q) = true, want false", scope)
 		}
 	}
 }
