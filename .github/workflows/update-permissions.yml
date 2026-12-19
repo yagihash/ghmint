@@ -55,7 +55,7 @@ jobs:
 
       - name: Create signed commit
         if: steps.diff.outputs.changed == 'true'
-        uses: yagihash/actions/signed-commit@9523f466327c0906d3401ad46cb5c20ff6d75ab6 # v0.3.0
+        uses: yagihash/actions/signed-commit@7af1ae39acf668cef89d822e34d72fa184db3344 # v0.4.0
         with:
           token: ${{ steps.ghmint.outputs.token }}
           branch: ${{ env.UPDATE_BRANCH }}
@@ -65,7 +65,7 @@ jobs:
       - name: Create pull request
         id: pr
         if: steps.diff.outputs.changed == 'true'
-        uses: yagihash/actions/create-pull-request@9523f466327c0906d3401ad46cb5c20ff6d75ab6 # v0.3.0
+        uses: yagihash/actions/create-pull-request@7af1ae39acf668cef89d822e34d72fa184db3344 # v0.4.0
         with:
           token: ${{ steps.ghmint.outputs.token }}
           title: "chore: update GitHub App permissions from OpenAPI spec"
