@@ -16,6 +16,7 @@ import (
 	"github.com/yagihash/ghmint/internal/webhook"
 	"github.com/yagihash/ghmint/pkg/app"
 	"github.com/yagihash/ghmint/pkg/installation"
+	"github.com/yagihash/ghmint/pkg/logger"
 	"github.com/yagihash/ghmint/pkg/logger/cloudlogging"
 	ghpolicystore "github.com/yagihash/ghmint/pkg/policystore/github"
 	kmssigner "github.com/yagihash/ghmint/pkg/signer/kms"
@@ -27,6 +28,11 @@ const (
 	ExitOK = iota
 	ExitError
 )
+
+// shutdownTimeout is how long requests in flight may take to finish after a
+// signal. Cloud Run kills the process 10 seconds after SIGTERM, and closing
+// the check runs of interrupted validations takes up to 3 of them.
+const shutdownTimeout = 6 * time.Second
 
 func main() {
 	os.Exit(realMain())
@@ -108,28 +114,54 @@ func realMain() int {
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT)
 
-	go func() {
-		sig := <-sigCh
-		log.InfoContext(ctx, "received signal, shutting down", "signal", sig.String())
-		cancel() // stop webhook background goroutines
-		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer shutdownCancel()
-		if err := sts.Shutdown(shutdownCtx); err != nil {
-			log.ErrorContext(shutdownCtx, "shutdown error", "error", err)
-		}
-	}()
-
 	addr := net.JoinHostPort("", strconv.Itoa(cfg.Port))
 	log.InfoContext(ctx, "server starting", "addr", addr)
-	if err := sts.Serve(addr); err != nil && !errors.Is(err, http.ErrServerClosed) {
+	err = serve(ctx, sts, addr, sigCh, log, func() {
+		cancel()
+		if wh != nil {
+			wh.Wait()
+		}
+	})
+	if err != nil {
 		log.ErrorContext(ctx, "server error", "error", err)
 		return ExitError
 	}
 
-	if wh != nil {
-		wh.Wait()
-	}
-
 	log.InfoContext(ctx, "server stopped")
 	return ExitOK
+}
+
+type service interface {
+	Serve(addr string) error
+	Shutdown(ctx context.Context) error
+}
+
+// serve runs the service until it fails or a signal arrives. On a signal it
+// lets the requests in flight finish, for up to shutdownTimeout, and then
+// calls stopBackground, which has to end the work that outlives a request.
+//
+// Serve returns as soon as Shutdown is called, not when it is done, so the
+// process must not exit on that alone.
+func serve(ctx context.Context, svc service, addr string, sigCh <-chan os.Signal, log logger.Logger, stopBackground func()) error {
+	served := make(chan error, 1)
+	go func() { served <- svc.Serve(addr) }()
+
+	select {
+	case err := <-served:
+		stopBackground()
+		if errors.Is(err, http.ErrServerClosed) {
+			return nil
+		}
+		return err
+	case sig := <-sigCh:
+		log.InfoContext(ctx, "received signal, shutting down", "signal", sig.String())
+	}
+
+	shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), shutdownTimeout)
+	defer cancel()
+	if err := svc.Shutdown(shutdownCtx); err != nil {
+		log.ErrorContext(ctx, "shutdown error", "error", err)
+	}
+	stopBackground()
+	return nil
 }
