@@ -49,6 +49,13 @@ func (s *server) issue(ctx context.Context, rawToken, org, scope, policy string)
 		return installation.IssueResult{}, &issueError{issuePolicyFailed}
 	}
 
+	// GitHub takes a request without permissions as a request for all the App
+	// has. The bundled Verifier never returns none; a custom one might.
+	if len(res.Permissions) == 0 {
+		s.logger.WarnContext(ctx, "policy denied token issuance", "scope", scope, "policy", policy, "reason", "verifier returned no permissions")
+		return installation.IssueResult{}, &issueError{issueDenied}
+	}
+
 	// An unregistered App is a policy-side failure, so it is reported like any
 	// other denial (fail-closed) and the name is only disclosed in the log.
 	// A custom Verifier may leave App empty, which means "default".

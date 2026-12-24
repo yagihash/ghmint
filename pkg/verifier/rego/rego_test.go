@@ -335,3 +335,48 @@ func TestVerify_SyntaxErrorReasonIsBounded(t *testing.T) {
 		t.Errorf("reason should say where the first error is: %s", denial.Reason)
 	}
 }
+
+// An empty list grants every repository only when the policy says so in as
+// many words. Any other way to end up with one is a denial.
+func TestVerify_EmptyRepositories(t *testing.T) {
+	tests := []struct {
+		name    string
+		rule    string
+		wantAll bool
+	}{
+		{"written with :=", `repositories := []`, true},
+		{"written with =", `repositories = []`, true},
+		{"condition", `repositories := [] if input.iss`, false},
+		{"literal true body", `repositories := [] if { input.iss; true }`, false},
+		{"default", "default repositories := []\nrepositories := [\"org/a\"] if input.missing", false},
+		{"only a default", `default repositories := []`, false},
+		{"else", `repositories := ["org/a"] if { input.missing } else := []`, false},
+		{"two rules", "repositories := []\nrepositories := [] if input.iss", false},
+		{"filter", `repositories := [r | some r in ["org/a"]; r == input.missing]`, false},
+		{"partial set", `repositories contains "org/a" if input.missing`, false},
+		{"empty set", `repositories := set()`, false},
+		{"other rule", "none := []\nrepositories := none", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			store := &staticPolicyStore{content: policy(`issuer := "https://a.example"
+permissions := {"contents": "read"}
+allow := true
+` + tt.rule)}
+			res, err := rego.New(store).Verify(context.Background(), claims(issuer), "org", "policy")
+			if !tt.wantAll {
+				assertDenialError(t, err)
+				if !strings.Contains(err.Error(), "empty list") {
+					t.Errorf("reason = %q", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if len(res.Repositories) != 0 {
+				t.Errorf("repositories = %v, want none listed", res.Repositories)
+			}
+		})
+	}
+}

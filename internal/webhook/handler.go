@@ -337,7 +337,7 @@ func (h *Handler) processValidation(ctx context.Context, log logger.Logger, payl
 			continue
 		}
 
-		vr := validateRegoFile(f, content, isOrgRepo, h.apps)
+		vr := validateRegoFile(f, content, isOrgRepo, h.apps, owner)
 		for _, e := range vr.Errors {
 			annotations = append(annotations, newAnnotation(f, e.Line, "failure", e.Message))
 		}

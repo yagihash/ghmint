@@ -146,7 +146,14 @@ func (c *Client) InvalidateToken(owner, token string) {
 // IssueToken issues a GitHub App Installation Access Token scoped to the given
 // permissions and repositories. Unlike TokenForOwner, results are not cached
 // because the token is specific to the requested permissions.
+//
+// permissions must not be empty: GitHub takes a request without permissions
+// as a request for all the App has. Empty repositories, on the other hand,
+// mean every repository the installation can access.
 func (c *Client) IssueToken(ctx context.Context, owner string, permissions map[string]string, repositories []string) (IssueResult, error) {
+	if len(permissions) == 0 {
+		return IssueResult{}, errors.New("permissions must not be empty")
+	}
 	for _, r := range repositories {
 		repoOwner, name, found := strings.Cut(r, "/")
 		if !found || name == "" {

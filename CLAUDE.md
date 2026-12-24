@@ -36,7 +36,7 @@ OIDC ID Token の検証（署名・`aud`・`exp`・`iat`）はフレームワー
 | `pkg/policystore` | `PolicyStore` インターフェース定義のみ |
 | `pkg/policystore/github` | GitHub リポジトリから Rego ファイルを取得する `PolicyStore` 実装。`pkg/installation.Client` を使って認証する |
 | `pkg/installation` | GitHub App 認証クライアント。JWT 署名・installation ID・installation token 取得（キャッシュ付き）を提供。`TokenForOwner(ctx, owner) (string, error)` に加え、`IssueToken(ctx, owner, permissions, repositories) (IssueResult, error)` でユーザー向け Installation Access Token を発行する |
-| `internal/regocaps` | ポリシーに許可する built-in（`SafeCapabilities`）、ポリシーファイルの上限（`ParseModule`）、ポリシー名とファイルパスの対応（`PolicyPath` / `PolicyName`）。PR チェックとランタイムの両方が使う |
+| `internal/regocaps` | ポリシーに許可する built-in（`SafeCapabilities`）、ポリシーファイルの上限（`ParseModule`）、ポリシー名とファイルパスの対応（`PolicyPath` / `PolicyName`）、全リポジトリを許可する書き方の判定（`GrantsAllRepositories`）。PR チェックとランタイムの両方が使う |
 | `internal/ghlimit` | GitHub API のレート制限への対応（制限中の応答の判定、呼び出しの停止、404 の予算）。`pkg/installation` と `pkg/policystore/github` が使う |
 | `internal/webhook` | GitHub `pull_request` webhook を受信し、`.github/ghmint/*.rego` の静的バリデーションを行い、GitHub Checks API で結果を報告する |
 | `pkg/app` | サービス全体を束ねる `App` 型。OIDC 検証・Token 発行・HTTP サーバーを内部で構築する。HTTP ハンドラは unexported |
@@ -256,7 +256,9 @@ OIDC 検証〜ポリシー評価〜トークン発行の共通処理は `pkg/app
 5. `.github` リポジトリ以外のポリシーで `repositories` ルールが定義されていないかの確認
 6. `app` ルールが登録済みの App 名か（4 と同じく定数のみ対象）
 7. `regocaps.SafeCapabilities()` でのコンパイルチェック。許可されていない built-in の使用は、関数名を明示した error として報告する（許可リストは秘匿情報ではない）
-8. ポリシーの大きさの上限（後述の「ポリシーの大きさの上限」）。超過は、パースやコンパイルの前に error として報告する
+8. `issuer`（文字列）・`allow`（真偽値）の型と、空の `permissions`（定数のみ対象。他の分岐がある場合の空は warning）
+9. org スコープのポリシーの `repositories`: 配列か、`owner/repo` 形式か、owner がリポジトリの持ち主と同じか、空配列になる書き方でないか（定数のみ対象。計算で組み立てる場合は warning）
+10. ポリシーの大きさの上限（後述の「ポリシーの大きさの上限」）。超過は、パースやコンパイルの前に error として報告する
 
 `permissions` の valid な key-value は `tools/gen-permissions` で GitHub REST API OpenAPI spec（`components/schemas/app-permissions`）から生成し、`internal/webhook/permissions_gen.go` に保存する。毎週月曜に `.github/workflows/update-permissions.yml` が自動更新する。
 
@@ -343,8 +345,13 @@ type PolicyStore interface {
 | ポリシーの定義 | 挙動 |
 |---|---|
 | 未定義（undefined） | ポリシーファイルの置き場所リポジトリのみ（scope に対応するリポジトリ） |
-| `[]`（空配列） | GitHub App がアクセス可能な全リポジトリ（制限なし） |
+| 無条件の定数 `repositories := []` が 1 つだけ | GitHub App がアクセス可能な全リポジトリ（制限なし） |
+| 評価結果が空配列（上記以外） | deny。条件・`default`・`else`・内包表記などで空になった場合は「該当なし」とみなす |
 | `["org/a", "org/b"]` | 指定したリポジトリのみ |
+
+全リポジトリの判定は、評価結果ではなくソース（AST）で行う（`regocaps.GrantsAllRepositories`。PR チェックと共通）。評価結果だけでは、書かれた `[]` と、絞り込んだ結果の空配列を区別できない。
+
+`permissions` が空のトークン要求は、GitHub では「App の全権限」を意味する。Rego 版の `Verifier` は空を deny するが、自作の `Verifier` に備えて `server.issue`（deny）と `installation.IssueToken`（エラー）でも拒否する。
 
 **`scope=<org>/<repo>` の場合**: `repositories` がポリシー内で定義されていたらエラー。必ず undefined にして、単一リポジトリ（scope のリポジトリ）のみに絞られる動作を使う。
 

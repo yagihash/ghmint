@@ -16,7 +16,9 @@ issuer := "https://token.actions.githubusercontent.com"
 permissions := {"contents": "read"}
 
 # Explicitly list the repositories this token may access.
-# Use [] to grant access to all repositories the App is installed on.
+# `repositories := []` grants access to all repositories the App is installed
+# on. It has to be written exactly like that: a list that a condition or a
+# comprehension leaves empty issues no token.
 repositories := ["myorg/shared-lib", "myorg/common-config"]
 
 allow if {

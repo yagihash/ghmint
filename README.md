@@ -200,7 +200,8 @@ package ghmint
 | Definition | Behaviour |
 |---|---|
 | Omitted (`undefined`) | The repository inferred from `scope` (for `org/repo`) or `org/.github` (for `org`) |
-| `[]` (empty array) | All repositories the App has access to |
+| `[]`, written as a single unconditional `repositories := []` | All repositories the App has access to |
+| An empty list from a condition, a `default` or a computation | No token is issued |
 | `["org/a", "org/b"]` | Exactly the listed repositories |
 
 **`app`:**

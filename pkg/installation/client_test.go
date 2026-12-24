@@ -107,7 +107,7 @@ func TestIssueToken_InstallationNotFound(t *testing.T) {
 	defer srv.Close()
 
 	c := newTestClient(t, srv)
-	if _, err := c.IssueToken(context.Background(), "myorg", nil, nil); err == nil {
+	if _, err := c.IssueToken(context.Background(), "myorg", map[string]string{"contents": "read"}, nil); err == nil {
 		t.Fatal("expected error for 404 installation")
 	}
 }
@@ -125,7 +125,7 @@ func TestIssueToken_TokenCreationFailed(t *testing.T) {
 	defer srv.Close()
 
 	c := newTestClient(t, srv)
-	if _, err := c.IssueToken(context.Background(), "myorg", nil, nil); err == nil {
+	if _, err := c.IssueToken(context.Background(), "myorg", map[string]string{"contents": "read"}, nil); err == nil {
 		t.Fatal("expected error for 403 token creation")
 	}
 }
@@ -146,7 +146,7 @@ func TestIssueToken_EmptyToken(t *testing.T) {
 	defer srv.Close()
 
 	c := newTestClient(t, srv)
-	if _, err := c.IssueToken(context.Background(), "myorg", nil, nil); err == nil {
+	if _, err := c.IssueToken(context.Background(), "myorg", map[string]string{"contents": "read"}, nil); err == nil {
 		t.Fatal("expected error for empty token in response")
 	}
 }
@@ -163,7 +163,7 @@ func TestIssueToken_ContextCancelled(t *testing.T) {
 	c := newTestClient(t, srv)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, err := c.IssueToken(ctx, "myorg", nil, nil); err == nil {
+	if _, err := c.IssueToken(ctx, "myorg", map[string]string{"contents": "read"}, nil); err == nil {
 		t.Fatal("expected error for cancelled context")
 	}
 }
@@ -190,7 +190,7 @@ func TestIssueToken_RepoNamesStripped(t *testing.T) {
 	defer srv.Close()
 
 	c := newTestClient(t, srv)
-	result, err := c.IssueToken(context.Background(), "myorg", nil, []string{"myorg/repo-a", "myorg/repo-b"})
+	result, err := c.IssueToken(context.Background(), "myorg", map[string]string{"contents": "read"}, []string{"myorg/repo-a", "myorg/repo-b"})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -213,7 +213,7 @@ func TestIssueToken_MalformedRepository(t *testing.T) {
 	defer srv.Close()
 
 	c := newTestClient(t, srv)
-	_, err := c.IssueToken(context.Background(), "myorg", nil, []string{"repo-without-slash"})
+	_, err := c.IssueToken(context.Background(), "myorg", map[string]string{"contents": "read"}, []string{"repo-without-slash"})
 	if err == nil {
 		t.Fatal("expected error for repository without owner/repo format")
 	}
@@ -227,7 +227,7 @@ func TestIssueToken_MalformedRepositoryEmptyName(t *testing.T) {
 	defer srv.Close()
 
 	c := newTestClient(t, srv)
-	_, err := c.IssueToken(context.Background(), "myorg", nil, []string{"myorg/"})
+	_, err := c.IssueToken(context.Background(), "myorg", map[string]string{"contents": "read"}, []string{"myorg/"})
 	if err == nil {
 		t.Fatal("expected error for repository with empty name")
 	}
@@ -241,7 +241,7 @@ func TestIssueToken_RepositoryOwnerMismatch(t *testing.T) {
 	defer srv.Close()
 
 	c := newTestClient(t, srv)
-	_, err := c.IssueToken(context.Background(), "myorg", nil, []string{"otherorg/repo"})
+	_, err := c.IssueToken(context.Background(), "myorg", map[string]string{"contents": "read"}, []string{"otherorg/repo"})
 	if err == nil {
 		t.Fatal("expected error for repository owner not matching token owner")
 	}
@@ -256,7 +256,7 @@ func TestIssueToken_RepositoryOwnerCaseInsensitive(t *testing.T) {
 	defer srv.Close()
 
 	c := newTestClient(t, srv)
-	if _, err := c.IssueToken(context.Background(), "myorg", nil, []string{"MyOrg/repo"}); err != nil {
+	if _, err := c.IssueToken(context.Background(), "myorg", map[string]string{"contents": "read"}, []string{"MyOrg/repo"}); err != nil {
 		t.Fatalf("expected owner comparison to be case-insensitive, got error: %v", err)
 	}
 }
@@ -280,10 +280,10 @@ func TestSignJWT_ReusedAcrossCalls(t *testing.T) {
 
 	// Two different owners, each cold on installID/token cache, should
 	// still share a single signed App JWT.
-	if _, err := c.IssueToken(context.Background(), "org-a", nil, nil); err != nil {
+	if _, err := c.IssueToken(context.Background(), "org-a", map[string]string{"contents": "read"}, nil); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if _, err := c.IssueToken(context.Background(), "org-b", nil, nil); err != nil {
+	if _, err := c.IssueToken(context.Background(), "org-b", map[string]string{"contents": "read"}, nil); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if cs.count != 1 {
@@ -686,11 +686,25 @@ func TestInstallationLookup_RateLimited(t *testing.T) {
 		if _, err := c.TokenForOwner(context.Background(), owner); err == nil || IsNotFound(err) {
 			t.Errorf("TokenForOwner: err = %v", err)
 		}
-		if _, err := c.IssueToken(context.Background(), owner, nil, nil); err == nil || IsNotFound(err) {
+		if _, err := c.IssueToken(context.Background(), owner, map[string]string{"contents": "read"}, nil); err == nil || IsNotFound(err) {
 			t.Errorf("IssueToken: err = %v", err)
 		}
 	}
 	if n := calls.Load(); n != 1 {
 		t.Errorf("made %d lookups, want 1", n)
+	}
+}
+
+// GitHub takes a request without permissions as a request for all of them.
+func TestIssueToken_EmptyPermissions(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Error("github was called")
+	}))
+	defer srv.Close()
+	c := newTestClient(t, srv)
+	for _, permissions := range []map[string]string{nil, {}} {
+		if _, err := c.IssueToken(context.Background(), "org", permissions, nil); err == nil {
+			t.Error("expected an error")
+		}
 	}
 }

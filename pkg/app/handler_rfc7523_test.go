@@ -122,7 +122,7 @@ func TestHandleTokenRFC7523_Failures(t *testing.T) {
 		{"invalid assertion", newTestServer(&mockOIDCVerifier{err: errors.New("bad")}, nil, nil), 400, "invalid_grant"},
 		{"policy denied", newTestServer(ok, nil, &mockPolicyVerifier{err: &verifier.DenialError{Reason: "no"}}), 400, "invalid_grant"},
 		{"policy internal", newTestServer(ok, nil, &mockPolicyVerifier{err: errors.New("boom")}), 500, "server_error"},
-		{"issue failed", newTestServer(ok, &mockTokenIssuer{err: errors.New("gh")}, &mockPolicyVerifier{}), 500, "server_error"},
+		{"issue failed", newTestServer(ok, &mockTokenIssuer{err: errors.New("gh")}, &mockPolicyVerifier{permissions: map[string]string{"contents": "read"}}), 500, "server_error"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

@@ -42,6 +42,10 @@ func (v *RegoVerifier) Verify(ctx context.Context, claims map[string]any, scope,
 		return verifier.Result{}, &verifier.DenialError{Reason: "policy: " + regocaps.ErrorSummary(err)}
 	}
 
+	// Decided on the source, before evaluation: the result cannot tell a
+	// written [] from a list that came out empty.
+	allRepositories := regocaps.GrantsAllRepositories(module)
+
 	evalCtx, cancel := context.WithTimeout(ctx, evalTimeout)
 	defer cancel()
 
@@ -137,6 +141,9 @@ func (v *RegoVerifier) Verify(ctx context.Context, claims map[string]any, scope,
 			return verifier.Result{}, &verifier.DenialError{Reason: fmt.Sprintf("policy: repositories has unexpected type %T", repoVal)}
 		}
 		if len(rawRepos) == 0 {
+			if !allRepositories {
+				return verifier.Result{}, &verifier.DenialError{Reason: "policy: repositories evaluated to an empty list; only a single unconditional `repositories := []` grants all repositories"}
+			}
 			repositories = nil
 		} else {
 			repositories = make([]string, 0, len(rawRepos))

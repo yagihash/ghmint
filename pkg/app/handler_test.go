@@ -397,3 +397,21 @@ func TestHandleToken_EmptyAppMeansDefault(t *testing.T) {
 		t.Errorf("expected 200 via default app, got %d (calls=%d)", rr.Code, ti.calls)
 	}
 }
+
+// A custom Verifier may forget to set Permissions. GitHub would take that as
+// a request for every permission of the App.
+func TestHandleToken_EmptyPermissionsDenied(t *testing.T) {
+	ti := &mockTokenIssuer{}
+	srv := newTestServer(&mockOIDCVerifier{}, ti, &mockPolicyVerifier{})
+	req := httptest.NewRequest(http.MethodPost, "/token", tokenRequestBody("org/repo", "pol"))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer dummy-token")
+	rr := httptest.NewRecorder()
+	srv.handleToken(rr, req)
+	if rr.Code != http.StatusForbidden {
+		t.Errorf("expected 403, got %d", rr.Code)
+	}
+	if ti.calls != 0 {
+		t.Error("a token was requested")
+	}
+}

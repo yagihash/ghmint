@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"regexp"
 	"slices"
+	"strings"
 
 	"github.com/open-policy-agent/opa/v1/ast"
 	"github.com/yagihash/ghmint/internal/regocaps"
@@ -42,7 +43,8 @@ type Finding struct {
 // isOrgRepo must be true when the file lives in a repository other than ".github",
 // indicating callers will invoke this policy with org/repo scope.
 // apps lists the registered App names that the "app" rule may select.
-func validateRegoFile(filename string, content []byte, isOrgRepo bool, apps []string) ValidationResult {
+// owner is the account the policy's repository belongs to.
+func validateRegoFile(filename string, content []byte, isOrgRepo bool, apps []string, owner string) ValidationResult {
 	var result ValidationResult
 
 	// ParseModule applies the size and nesting limits around the parser, so
@@ -78,6 +80,8 @@ func validateRegoFile(filename string, content []byte, isOrgRepo bool, apps []st
 		})
 	}
 
+	allRepositories := regocaps.GrantsAllRepositories(module)
+
 	// Compile with the same restricted capabilities as the runtime evaluator so that
 	// disallowed built-ins (and other compile errors) are rejected before merge.
 	if findings := compileFindings(filename, module); len(findings) > 0 {
@@ -112,6 +116,10 @@ func validateRegoFile(filename string, content []byte, isOrgRepo bool, apps []st
 		}
 	}
 
+	if !isOrgRepo && !allRepositories {
+		result = validateRepositories(module, owner, result)
+	}
+	result = validateTypes(module, result)
 	result = validatePermissionsKV(module, result)
 	result = validateApp(module, apps, result)
 
@@ -148,6 +156,63 @@ func constantValue(rule *ast.Rule) (any, bool) {
 		return nil, false
 	}
 	return v, true
+}
+
+// validateTypes checks the type of every constant "issuer" and "allow" rule.
+// The runtime denies a policy that evaluates to any other type.
+func validateTypes(module *ast.Module, result ValidationResult) ValidationResult {
+	for _, rule := range rulesNamed(module, "issuer") {
+		if v, ok := constantValue(rule); ok {
+			if _, isStr := v.(string); !isStr {
+				result.Errors = append(result.Errors, Finding{Line: rule.Loc().Row, Message: fmt.Sprintf("issuer must be a string, got %T", v)})
+			}
+		}
+	}
+	for _, rule := range rulesNamed(module, "allow") {
+		if v, ok := constantValue(rule); ok {
+			if _, isBool := v.(bool); !isBool {
+				result.Errors = append(result.Errors, Finding{Line: rule.Loc().Row, Message: fmt.Sprintf("allow must be a boolean, got %T", v)})
+			}
+		}
+	}
+	return result
+}
+
+// validateRepositories checks the "repositories" rules of an org-scope policy
+// that does not grant all repositories (see regocaps.GrantsAllRepositories).
+func validateRepositories(module *ast.Module, owner string, result ValidationResult) ValidationResult {
+	for _, rule := range rulesNamed(module, "repositories") {
+		line := rule.Loc().Row
+		v, ok := constantValue(rule)
+		if !ok {
+			result.Warnings = append(result.Warnings, Finding{
+				Line:    line,
+				Message: "repositories is not a constant; validation skipped. No token is issued when it evaluates to an empty list",
+			})
+			continue
+		}
+		list, isList := v.([]any)
+		if !isList {
+			result.Errors = append(result.Errors, Finding{Line: line, Message: fmt.Sprintf("repositories must be an array, got %T", v)})
+			continue
+		}
+		if len(list) == 0 {
+			result.Errors = append(result.Errors, Finding{
+				Line:    line,
+				Message: "this empty list issues no token: only a single unconditional `repositories := []` grants all repositories",
+			})
+		}
+		for _, item := range list {
+			repo, isStr := item.(string)
+			repoOwner, name, found := strings.Cut(repo, "/")
+			if !isStr || !found || repoOwner == "" || name == "" {
+				result.Errors = append(result.Errors, Finding{Line: line, Message: fmt.Sprintf("repositories: %v is not in owner/repo format", item)})
+			} else if !strings.EqualFold(repoOwner, owner) {
+				result.Errors = append(result.Errors, Finding{Line: line, Message: fmt.Sprintf("repositories: %q does not belong to %q", repo, owner)})
+			}
+		}
+	}
+	return result
 }
 
 // validateApp checks that every constant "app" rule names a registered GitHub
@@ -219,7 +284,8 @@ func compileFindings(filename string, module *ast.Module) []Finding {
 // permissions object is only warned about; the runtime evaluator in
 // pkg/verifier/rego is authoritative and GitHub rejects unknown permissions.
 func validatePermissionsKV(module *ast.Module, result ValidationResult) ValidationResult {
-	for _, rule := range rulesNamed(module, "permissions") {
+	rules := rulesNamed(module, "permissions")
+	for _, rule := range rules {
 		line := rule.Loc().Row
 		v, ok := constantValue(rule)
 		if !ok {
@@ -236,6 +302,15 @@ func validatePermissionsKV(module *ast.Module, result ValidationResult) Validati
 				Message: fmt.Sprintf("permissions must be an object, got %T", v),
 			})
 			continue
+		}
+		if len(perms) == 0 {
+			// Next to other rules, an empty object is a way to say "deny".
+			f := Finding{Line: line, Message: "permissions is empty; no token is issued"}
+			if len(rules) == 1 {
+				result.Errors = append(result.Errors, f)
+			} else {
+				result.Warnings = append(result.Warnings, f)
+			}
 		}
 		for k, val := range perms {
 			allowed, known := validPermissions[k]
