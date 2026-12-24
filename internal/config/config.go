@@ -34,24 +34,31 @@ func (a AppConfig) KMSKeyName() string {
 	)
 }
 
+// Config is read from STS_* environment variables.
+//
+// Fields carry no envconfig:"NAME" tag, except for Port: with one, envconfig
+// falls back to the unprefixed variable (e.g. AUDIENCE or DEBUG) when the
+// prefixed one is unset, so an unrelated variable could configure the
+// service. Names are derived from the field names instead.
 type Config struct {
+	// Port is STS_PORT or, when that is unset, PORT, which Cloud Run sets.
 	Port           int      `envconfig:"PORT" default:"8080"`
-	Debug          bool     `envconfig:"DEBUG" default:"false"`
-	Audience       string   `envconfig:"AUDIENCE" required:"true"`
-	AppID          string   `envconfig:"APP_ID" required:"true"`
-	AllowedIssuers []string `envconfig:"ALLOWED_ISSUERS" default:"https://token.actions.githubusercontent.com"`
-	WebhookSecret  string   `envconfig:"WEBHOOK_SECRET"`
+	Debug          bool     `split_words:"true" default:"false"`
+	Audience       string   `split_words:"true" required:"true"`
+	AppID          string   `split_words:"true" required:"true"`
+	AllowedIssuers []string `split_words:"true" default:"https://token.actions.githubusercontent.com"`
+	WebhookSecret  string   `split_words:"true"`
 	// ExtraApps lists the names of additional GitHub Apps from STS_APPS
 	// (comma-separated). Each name N is configured by STS_APP_<N>_ID and
 	// STS_APP_<N>_KMS_*. It is read in Load with os.LookupEnv, not envconfig,
 	// which would fall back to an unprefixed APPS variable.
 	ExtraApps []string `ignored:"true"`
 
-	KMSProjectID  string `envconfig:"KMS_PROJECT_ID" required:"true"`
-	KMSLocation   string `envconfig:"KMS_LOCATION" required:"true"`
-	KMSKeyRingID  string `envconfig:"KMS_KEYRING_ID" required:"true"`
-	KMSKeyID      string `envconfig:"KMS_KEY_ID" required:"true"`
-	KMSKeyVersion string `envconfig:"KMS_KEY_VERSION" required:"true"`
+	KMSProjectID  string `split_words:"true" required:"true"`
+	KMSLocation   string `split_words:"true" required:"true"`
+	KMSKeyringID  string `split_words:"true" required:"true"`
+	KMSKeyID      string `split_words:"true" required:"true"`
+	KMSKeyVersion string `split_words:"true" required:"true"`
 
 	// Apps is derived by Load: the "default" App (STS_APP_ID, STS_KMS_*)
 	// followed by the extra Apps listed in STS_APPS, in that order.
@@ -71,7 +78,7 @@ func (c *Config) AppNames() []string {
 func (c *Config) KMSKeyName() string {
 	return fmt.Sprintf(
 		"projects/%s/locations/%s/keyRings/%s/cryptoKeys/%s/cryptoKeyVersions/%s",
-		c.KMSProjectID, c.KMSLocation, c.KMSKeyRingID, c.KMSKeyID, c.KMSKeyVersion,
+		c.KMSProjectID, c.KMSLocation, c.KMSKeyringID, c.KMSKeyID, c.KMSKeyVersion,
 	)
 }
 
@@ -114,7 +121,7 @@ func loadApps(c *Config) ([]AppConfig, error) {
 		AppID:         c.AppID,
 		KMSProjectID:  c.KMSProjectID,
 		KMSLocation:   c.KMSLocation,
-		KMSKeyRingID:  c.KMSKeyRingID,
+		KMSKeyRingID:  c.KMSKeyringID,
 		KMSKeyID:      c.KMSKeyID,
 		KMSKeyVersion: c.KMSKeyVersion,
 	}}

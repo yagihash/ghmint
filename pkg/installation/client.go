@@ -389,7 +389,9 @@ func (c *Client) issueToken(ctx context.Context, jwt string, installID int64, pe
 	if err != nil {
 		return IssueResult{}, fmt.Errorf("parse expires_at: %w", err)
 	}
-	var repos []string
+	// Not nil, so that a token for all repositories, for which GitHub lists
+	// none, is reported as [] and not as null.
+	repos := make([]string, 0, len(result.Repositories))
 	for _, r := range result.Repositories {
 		repos = append(repos, r.FullName)
 	}

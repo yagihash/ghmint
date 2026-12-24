@@ -321,3 +321,21 @@ func TestVerify_SlowIssuerDoesNotBlockOthers(t *testing.T) {
 		t.Errorf("expected per-issuer locks to be released, got %d left", n)
 	}
 }
+
+func TestProvider_CacheIsBounded(t *testing.T) {
+	key := mustGenerateRSAKey(t)
+	srv := newTestOIDCServer(t, &key.PublicKey)
+	v := New(srv.URL, nil)
+	for i := range maxProviders {
+		v.providers[string(rune('a'+i%26))+srv.URL+string(rune(0x4e00+i))] = nil
+	}
+	if _, err := v.provider(tlsCtx(t, srv), srv.URL); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(v.providers); n > maxProviders {
+		t.Errorf("holds %d providers, want at most %d", n, maxProviders)
+	}
+	if v.providers[srv.URL] == nil {
+		t.Error("the provider just discovered is not cached")
+	}
+}

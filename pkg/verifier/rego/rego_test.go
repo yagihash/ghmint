@@ -380,3 +380,16 @@ allow := true
 		})
 	}
 }
+
+func TestVerify_SetOperators(t *testing.T) {
+	store := &staticPolicyStore{content: policy(`issuer := "https://a.example"
+permissions := {"contents": "read"}
+allow if {
+	({"a"} | {"b"}) == {"a", "b"}
+	({"a", "b"} & {"b"}) == {"b"}
+	({"a", "b"} - {"b"}) == {"a"}
+}`)}
+	if _, err := rego.New(store).Verify(context.Background(), claims(issuer), "org/repo", "policy"); err != nil {
+		t.Errorf("unexpected error: %v", err)
+	}
+}

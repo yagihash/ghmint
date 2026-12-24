@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -353,7 +354,7 @@ func TestHandleTokenRFC7523_UnregisteredApp(t *testing.T) {
 }
 
 func TestConfigValidate_Apps(t *testing.T) {
-	base := Config{Audience: "a", Installation: &installation.Client{}, Logger: testLog{}, Verifier: &mockPolicyVerifierShim{}}
+	base := Config{Audience: "a", AllowedIssuers: []string{"https://a.example"}, Installation: &installation.Client{}, Logger: testLog{}, Verifier: &mockPolicyVerifierShim{}}
 	if err := base.Validate(); err != nil {
 		t.Fatalf("base config must be valid: %v", err)
 	}
@@ -413,5 +414,79 @@ func TestHandleToken_EmptyPermissionsDenied(t *testing.T) {
 	}
 	if ti.calls != 0 {
 		t.Error("a token was requested")
+	}
+}
+
+func TestHandleToken_HeaderForms(t *testing.T) {
+	tests := []struct {
+		contentType, authorization string
+		want                       int
+	}{
+		{"application/json", "Bearer tok", http.StatusOK},
+		{"application/json; charset=utf-8", "Bearer tok", http.StatusOK},
+		{"Application/JSON", "bearer tok", http.StatusOK},
+		{"application/json", "BEARER  tok", http.StatusOK},
+		{"text/plain", "Bearer tok", http.StatusUnsupportedMediaType},
+		{"application/json;;", "Bearer tok", http.StatusUnsupportedMediaType},
+		{"application/json", "Basic tok", http.StatusBadRequest},
+		{"application/json", "Bearer", http.StatusBadRequest},
+		{"application/json", "Bearer ", http.StatusBadRequest},
+		{"application/json", "Bearertok", http.StatusBadRequest},
+	}
+	for _, tt := range tests {
+		t.Run(tt.contentType+" "+tt.authorization, func(t *testing.T) {
+			srv := newTestServer(&mockOIDCVerifier{}, &mockTokenIssuer{}, &mockPolicyVerifier{permissions: map[string]string{"contents": "read"}})
+			req := httptest.NewRequest(http.MethodPost, "/token", tokenRequestBody("org/repo", "pol"))
+			req.Header.Set("Content-Type", tt.contentType)
+			req.Header.Set("Authorization", tt.authorization)
+			rr := httptest.NewRecorder()
+			srv.handleToken(rr, req)
+			if rr.Code != tt.want {
+				t.Errorf("status = %d, want %d", rr.Code, tt.want)
+			}
+		})
+	}
+}
+
+func TestHandleToken_IssueErrorStatus(t *testing.T) {
+	for status, want := range map[int]int{
+		http.StatusNotFound:            http.StatusForbidden,
+		http.StatusUnprocessableEntity: http.StatusForbidden,
+		http.StatusUnauthorized:        http.StatusInternalServerError,
+		http.StatusForbidden:           http.StatusInternalServerError,
+		http.StatusTooManyRequests:     http.StatusInternalServerError,
+		http.StatusBadGateway:          http.StatusInternalServerError,
+	} {
+		ti := &mockTokenIssuer{err: fmt.Errorf("wrapped: %w", &installation.APIError{StatusCode: status})}
+		srv := newTestServer(&mockOIDCVerifier{}, ti, &mockPolicyVerifier{permissions: map[string]string{"contents": "read"}})
+		req := httptest.NewRequest(http.MethodPost, "/token", tokenRequestBody("org/repo", "pol"))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer tok")
+		rr := httptest.NewRecorder()
+		srv.handleToken(rr, req)
+		if rr.Code != want {
+			t.Errorf("github %d: status = %d, want %d", status, rr.Code, want)
+		}
+	}
+}
+
+func TestConfigValidate_Issuers(t *testing.T) {
+	base := Config{Audience: "a", Installation: &installation.Client{}, Logger: testLog{}, Verifier: &mockPolicyVerifier{}}
+	for _, tt := range []struct {
+		name    string
+		issuers []string
+		any     bool
+		wantErr bool
+	}{
+		{"neither", nil, false, true},
+		{"list", []string{"https://a.example"}, false, false},
+		{"any", nil, true, false},
+		{"both", []string{"https://a.example"}, true, true},
+	} {
+		cfg := base
+		cfg.AllowedIssuers, cfg.AllowAnyIssuer = tt.issuers, tt.any
+		if err := cfg.Validate(); (err != nil) != tt.wantErr {
+			t.Errorf("%s: err = %v, wantErr = %v", tt.name, err, tt.wantErr)
+		}
 	}
 }

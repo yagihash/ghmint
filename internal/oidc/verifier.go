@@ -24,6 +24,10 @@ const maxClockSkew = 2 * time.Minute
 // httpTimeout bounds each discovery and JWKS request to an OIDC issuer.
 const httpTimeout = 10 * time.Second
 
+// maxProviders bounds the provider cache, which grows with the tokens
+// presented when no allow-list is set.
+const maxProviders = 256
+
 type Verifier struct {
 	audience       string
 	allowedIssuers []string // nil or empty means all issuers are allowed
@@ -161,6 +165,12 @@ func (v *Verifier) provider(ctx context.Context, issuer string) (*coreidoidc.Pro
 	}
 	if err != nil {
 		return nil, fmt.Errorf("failed to discover OIDC provider for issuer %q: %w", issuer, err)
+	}
+	for k := range v.providers {
+		if len(v.providers) < maxProviders {
+			break
+		}
+		delete(v.providers, k) // only costs another discovery
 	}
 	v.providers[issuer] = p
 	return p, nil

@@ -97,6 +97,9 @@ func TestIssueToken_Success(t *testing.T) {
 	if !result.ExpiresAt.Equal(expiresAt) {
 		t.Errorf("expected expires_at=%v, got %v", expiresAt, result.ExpiresAt)
 	}
+	if result.Repositories == nil {
+		t.Error("expected an empty list of repositories, got nil")
+	}
 }
 
 func TestIssueToken_InstallationNotFound(t *testing.T) {

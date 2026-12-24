@@ -34,6 +34,7 @@ var allowedBuiltins = map[string]bool{
 	"glob.match": true, "glob.quote_meta": true,
 	// Array / Set / Object
 	"array.concat": true, "array.slice": true, "array.reverse": true,
+	"and": true, "or": true, // & and | on sets
 	"intersection": true, "union": true,
 	"object.get": true, "object.keys": true,
 	"object.union": true, "object.union_n": true,
