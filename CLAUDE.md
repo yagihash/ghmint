@@ -82,6 +82,8 @@ main.go が組み立てる実装:
 
 installation ID のキャッシュは App 自身の内部操作（`TokenForOwner`）でのみ使う。`IssueToken` は毎回 `/users/{owner}/installation` を引き直す（発行ごとに GitHub API 呼び出しが 1 回増える）。キャッシュは owner の「名前」と installation を結び付けるが、アカウント改名後に旧名を第三者が取得すると、キャッシュが旧アカウントの installation を指したまま、新しい名前の持ち主のリポジトリにあるポリシーでトークンが発行されうるため。引き直した結果 ID が変わっていた場合・404 の場合は、その owner の plain token キャッシュも破棄する。
 
+App を再インストールすると、installation ID が変わり、発行済みのトークンは期限前に無効になる。GitHub がキャッシュを否定したら（キャッシュした ID でのトークン発行が 404、キャッシュしたトークンでの API 呼び出しが 401）、その owner のキャッシュを捨てて 1 回だけやり直す。404 は `TokenForOwner` が自分で処理し、401 は呼び出し側（policystore・webhook）が `InvalidateToken` を呼んで取り直す。破棄するのは、否定された値がまだキャッシュに残っている場合だけ（並行するリクエストが取り直した新しい値を消さない）。
+
 コールドキャッシュ時も JWT 署名（KMS 呼び出し）は1回のみ（installation ID 取得とトークン発行で同一 JWT を再利用）。
 
 #### ユーザー向けトークン発行（`IssueToken`）はキャッシュしない

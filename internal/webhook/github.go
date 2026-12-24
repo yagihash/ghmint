@@ -54,6 +54,7 @@ const (
 // tokenSource provides the installation token the webhook calls GitHub with.
 type tokenSource interface {
 	TokenForOwner(ctx context.Context, owner string) (string, error)
+	InvalidateToken(owner, token string)
 }
 
 // quota is what GitHub last said about an installation's rate limit.

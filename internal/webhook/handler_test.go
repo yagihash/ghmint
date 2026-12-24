@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -81,7 +82,25 @@ func (s staticToken) TokenForOwner(context.Context, string) (string, error) {
 	return string(s), nil
 }
 
-type panickingTokens struct{}
+func (staticToken) InvalidateToken(string, string) {}
+
+// rotatingTokens hands out "stale" until it is invalidated, then "fresh".
+type rotatingTokens struct{ invalidated atomic.Bool }
+
+func (r *rotatingTokens) TokenForOwner(context.Context, string) (string, error) {
+	if r.invalidated.Load() {
+		return "fresh", nil
+	}
+	return "stale", nil
+}
+
+func (r *rotatingTokens) InvalidateToken(_, token string) {
+	if token == "stale" {
+		r.invalidated.Store(true)
+	}
+}
+
+type panickingTokens struct{ staticToken }
 
 func (panickingTokens) TokenForOwner(context.Context, string) (string, error) {
 	panic("boom")
@@ -794,6 +813,34 @@ func TestValidation_GitHubFailure(t *testing.T) {
 				t.Errorf("fetched %d files, want 1", n)
 			}
 		})
+	}
+}
+
+// Reinstalling the App revokes the cached token before it expires.
+func TestValidation_RevokedToken(t *testing.T) {
+	gh := newFakeGitHub(t)
+	gh.changes(map[string]string{".github/ghmint/a.rego": goodPolicy})
+	accepted := "Bearer fresh"
+	gh.before = func(r *http.Request) int {
+		if r.Header.Get("Authorization") != accepted {
+			return http.StatusUnauthorized
+		}
+		return 0
+	}
+	h := newTestHandler(t, gh)
+	h.gh.tokens = &rotatingTokens{}
+	h.validate(t)
+	if got := gh.result(t); got.Conclusion != "success" {
+		t.Errorf("conclusion = %q, want success", got.Conclusion)
+	}
+
+	// A token that is still rejected is not retried forever.
+	accepted = "none"
+	h.gh.tokens = &rotatingTokens{}
+	before := gh.count("", "")
+	h.validate(t)
+	if n := gh.count("", "") - before; n != 2 {
+		t.Errorf("made %d requests, want 2", n)
 	}
 }
 

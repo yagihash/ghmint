@@ -536,3 +536,136 @@ func TestIssueToken_NotFoundDropsCachedOwner(t *testing.T) {
 		t.Error("expected the cached installation ID to be dropped")
 	}
 }
+
+// installServer answers for an App whose installation ID is id, or that is
+// not installed when id is 0. Tokens can only be made for the current ID.
+func installServer(t *testing.T, id *atomic.Int64, lookups, tokens *atomic.Int32) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cur := id.Load()
+		if r.Method == http.MethodGet {
+			lookups.Add(1)
+			if cur == 0 {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			json.NewEncoder(w).Encode(map[string]any{"id": cur})
+			return
+		}
+		n := tokens.Add(1)
+		if cur == 0 || r.URL.Path != fmt.Sprintf("/app/installations/%d/access_tokens", cur) {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.WriteHeader(http.StatusCreated)
+		json.NewEncoder(w).Encode(map[string]any{"token": fmt.Sprintf("tok-%d-%d", cur, n)})
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// Reinstalling the App gives it a new installation ID. A cached ID that
+// GitHub no longer knows must not be used until it expires.
+func TestTokenForOwner_Reinstalled(t *testing.T) {
+	var id atomic.Int64
+	var lookups, tokens atomic.Int32
+	c := newTestClient(t, installServer(t, &id, &lookups, &tokens))
+	ctx := context.Background()
+
+	id.Store(100)
+	old, err := c.TokenForOwner(ctx, "org")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id.Store(200)
+
+	// The token is gone but the ID is still cached.
+	c.cache.mu.Lock()
+	delete(c.cache.installToks, "org")
+	c.cache.mu.Unlock()
+	got, err := c.TokenForOwner(ctx, "Org")
+	if err != nil {
+		t.Fatalf("after the reinstall: %v", err)
+	}
+	if got == old || !strings.HasPrefix(got, "tok-200-") {
+		t.Errorf("token = %q, want one of installation 200", got)
+	}
+	if lookups.Load() != 2 {
+		t.Errorf("made %d lookups, want 2", lookups.Load())
+	}
+}
+
+func TestTokenForOwner_Uninstalled(t *testing.T) {
+	var id atomic.Int64
+	var lookups, tokens atomic.Int32
+	c := newTestClient(t, installServer(t, &id, &lookups, &tokens))
+	ctx := context.Background()
+
+	id.Store(100)
+	tok, err := c.TokenForOwner(ctx, "org")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id.Store(0)
+	c.cache.mu.Lock()
+	delete(c.cache.installToks, "org")
+	c.cache.mu.Unlock()
+	for range 3 {
+		if _, err := c.TokenForOwner(ctx, "org"); !IsNotFound(err) {
+			t.Fatalf("err = %v, want not found", err)
+		}
+	}
+	// One attempt with the cached ID, one lookup; then the 404 is remembered.
+	if lookups.Load() != 2 || tokens.Load() != 2 {
+		t.Errorf("made %d lookups and %d token requests, want 2 and 2", lookups.Load(), tokens.Load())
+	}
+	c.InvalidateToken("org", tok) // nothing cached: must not panic
+}
+
+// A 404 for an ID that was just looked up is an answer, not a stale cache.
+func TestTokenForOwner_FreshIDIsNotRetried(t *testing.T) {
+	var tokens atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			json.NewEncoder(w).Encode(map[string]any{"id": 1})
+			return
+		}
+		tokens.Add(1)
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+	if _, err := newTestClient(t, srv).TokenForOwner(context.Background(), "org"); err == nil {
+		t.Fatal("expected an error")
+	}
+	if tokens.Load() != 1 {
+		t.Errorf("made %d token requests, want 1", tokens.Load())
+	}
+}
+
+func TestInvalidateToken(t *testing.T) {
+	var id atomic.Int64
+	var lookups, tokens atomic.Int32
+	c := newTestClient(t, installServer(t, &id, &lookups, &tokens))
+	ctx := context.Background()
+
+	id.Store(100)
+	old, err := c.TokenForOwner(ctx, "org")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id.Store(200)
+	c.InvalidateToken("ORG", old)
+	fresh, err := c.TokenForOwner(ctx, "org")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(fresh, "tok-200-") {
+		t.Errorf("token = %q, want one of installation 200", fresh)
+	}
+
+	// A slower request reports the old token after the new one was cached.
+	c.InvalidateToken("org", old)
+	if got, _ := c.TokenForOwner(ctx, "org"); got != fresh {
+		t.Errorf("token = %q, want the cached %q", got, fresh)
+	}
+}

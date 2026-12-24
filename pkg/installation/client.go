@@ -108,17 +108,35 @@ func (c *Client) TokenForOwner(ctx context.Context, owner string) (string, error
 		return "", fmt.Errorf("sign jwt: %w", err)
 	}
 
-	id, err := c.resolveInstallationID(ctx, jwt, owner)
+	id, cached, err := c.resolveInstallationID(ctx, jwt, owner)
 	if err != nil {
 		return "", fmt.Errorf("get installation id: %w", err)
 	}
 
 	token, expiresAt, err := c.installationToken(ctx, jwt, id)
+	if cached && IsNotFound(err) {
+		// The cached installation is gone. Reinstalling the App gives it a
+		// new ID, so look it up once more before giving up.
+		c.cache.forgetInstallID(owner, id)
+		id, _, err = c.resolveInstallationID(ctx, jwt, owner)
+		if err != nil {
+			return "", fmt.Errorf("get installation id: %w", err)
+		}
+		token, expiresAt, err = c.installationToken(ctx, jwt, id)
+	}
 	if err != nil {
 		return "", fmt.Errorf("get installation token: %w", err)
 	}
 	c.cache.setToken(owner, token, expiresAt)
 	return token, nil
+}
+
+// InvalidateToken drops a token that TokenForOwner returned and GitHub then
+// rejected with 401, which happens before the token expires when the App is
+// uninstalled. The next TokenForOwner call looks the installation up again.
+// It does nothing when another token has been cached for owner since.
+func (c *Client) InvalidateToken(owner, token string) {
+	c.cache.forgetToken(owner, token)
 }
 
 // IssueToken issues a GitHub App Installation Access Token scoped to the given
@@ -164,24 +182,24 @@ func (c *Client) IssueToken(ctx context.Context, owner string, permissions map[s
 }
 
 // resolveInstallationID returns the installation ID for owner, from cache
-// when possible. A 404 is remembered briefly so repeated requests for an
+// when possible, and whether it came from there. A 404 is remembered briefly so repeated requests for an
 // owner without an installation do not each reach GitHub.
-func (c *Client) resolveInstallationID(ctx context.Context, jwt, owner string) (int64, error) {
+func (c *Client) resolveInstallationID(ctx context.Context, jwt, owner string) (id int64, cached bool, err error) {
 	if id, ok := c.cache.getInstallID(owner); ok {
-		return id, nil
+		return id, true, nil
 	}
 	if c.cache.isNotFound(owner) {
-		return 0, &APIError{StatusCode: http.StatusNotFound, Message: "no installation for owner (cached)"}
+		return 0, false, &APIError{StatusCode: http.StatusNotFound, Message: "no installation for owner (cached)"}
 	}
-	id, err := c.installationID(ctx, jwt, owner)
+	id, err = c.installationID(ctx, jwt, owner)
 	if err != nil {
 		if IsNotFound(err) {
 			c.cache.setNotFound(owner)
 		}
-		return 0, err
+		return 0, false, err
 	}
 	c.cache.setInstallID(owner, id)
-	return id, nil
+	return id, false, nil
 }
 
 // signJWT returns a signed App JWT, reusing a cached one until it is close

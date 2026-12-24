@@ -122,6 +122,30 @@ func (c *cache) forgetOwner(owner string) {
 	delete(c.installToks, key)
 }
 
+// forgetInstallID drops the cached installation ID and token for owner if the
+// ID is still id. A concurrent call may have replaced it already.
+func (c *cache) forgetInstallID(owner string, id int64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	key := ownerKey(owner)
+	if e, ok := c.installIDs[key]; ok && e.id == id {
+		delete(c.installIDs, key)
+		delete(c.installToks, key)
+	}
+}
+
+// forgetToken drops the cached installation ID and token for owner if the
+// token is still token. A concurrent call may have replaced it already.
+func (c *cache) forgetToken(owner, token string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	key := ownerKey(owner)
+	if e, ok := c.installToks[key]; ok && e.token == token {
+		delete(c.installIDs, key)
+		delete(c.installToks, key)
+	}
+}
+
 func (c *cache) getToken(owner string) (string, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()

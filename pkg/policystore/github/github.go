@@ -27,6 +27,10 @@ const (
 // errPolicyNotFound marks a 404 from the Contents API so Fetch can remember it.
 var errPolicyNotFound = errors.New("policy file not found")
 
+// errTokenRejected marks a 401 from the Contents API so Fetch can retry with
+// a new token.
+var errTokenRejected = errors.New("installation token rejected")
+
 var validScope = regexp.MustCompile(`^[a-zA-Z0-9_.-]+(/[a-zA-Z0-9_.-]+)?$`)
 
 // isValidScope reports whether scope is safe to place in a GitHub API URL
@@ -106,17 +110,21 @@ func (r *RepoPolicyStore) Fetch(ctx context.Context, scope, policy string) ([]by
 	}
 
 	owner, _, _ := strings.Cut(repo, "/")
-	token, err := r.installClient.TokenForOwner(ctx, owner)
+	token, err := r.token(ctx, owner)
 	if err != nil {
-		// A 404 means the App is not installed on this owner. Callers choose
-		// the owner, so that is a property of the request, not an outage.
-		if installation.IsNotFound(err) {
-			return nil, fmt.Errorf("get installation token: %w", err)
-		}
-		return nil, fmt.Errorf("get installation token: %w: %w", policystore.ErrUpstream, err)
+		return nil, err
 	}
 
 	content, err := r.getFileContent(ctx, token, repo, path)
+	if errors.Is(err, errTokenRejected) {
+		// The cached token was revoked: the App was uninstalled, and maybe
+		// installed again. Try once with a new one.
+		r.installClient.InvalidateToken(owner, token)
+		if token, err = r.token(ctx, owner); err != nil {
+			return nil, err
+		}
+		content, err = r.getFileContent(ctx, token, repo, path)
+	}
 	if err != nil {
 		if errors.Is(err, errPolicyNotFound) {
 			r.cache.setNotFound(cacheKey, err)
@@ -129,6 +137,20 @@ func (r *RepoPolicyStore) Fetch(ctx context.Context, scope, policy string) ([]by
 
 	r.cache.set(cacheKey, content)
 	return content, nil
+}
+
+// token returns the installation token for the store's own calls on owner.
+func (r *RepoPolicyStore) token(ctx context.Context, owner string) (string, error) {
+	token, err := r.installClient.TokenForOwner(ctx, owner)
+	if err != nil {
+		// A 404 means the App is not installed on this owner. Callers choose
+		// the owner, so that is a property of the request, not an outage.
+		if installation.IsNotFound(err) {
+			return "", fmt.Errorf("get installation token: %w", err)
+		}
+		return "", fmt.Errorf("get installation token: %w: %w", policystore.ErrUpstream, err)
+	}
+	return token, nil
 }
 
 func (r *RepoPolicyStore) getFileContent(ctx context.Context, token, repo, path string) ([]byte, error) {
@@ -162,6 +184,9 @@ func (r *RepoPolicyStore) getFileContent(ctx context.Context, token, repo, path 
 		}
 		if resp.StatusCode == http.StatusNotFound {
 			return nil, fmt.Errorf("github api returned %d: %w: %s", resp.StatusCode, errPolicyNotFound, string(body))
+		}
+		if resp.StatusCode == http.StatusUnauthorized {
+			return nil, fmt.Errorf("github api returned %d: %w: %w: %s", resp.StatusCode, policystore.ErrUpstream, errTokenRejected, string(body))
 		}
 		return nil, fmt.Errorf("github api returned %d: %s", resp.StatusCode, string(body))
 	}

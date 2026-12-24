@@ -268,6 +268,15 @@ func (h *Handler) processValidation(ctx context.Context, log logger.Logger, payl
 	}
 
 	files, complete, err := h.gh.listPRFiles(ctx, token, owner, repo, prNumber)
+	if apiErr, ok := errors.AsType[*apiError](err); ok && apiErr.status == http.StatusUnauthorized {
+		// The cached token was revoked: the App was uninstalled and installed
+		// again. Try once with a new one.
+		h.gh.tokens.InvalidateToken(owner, token)
+		if token, err = h.gh.tokens.TokenForOwner(ctx, owner); err != nil {
+			return fmt.Errorf("get installation token: %w", err)
+		}
+		files, complete, err = h.gh.listPRFiles(ctx, token, owner, repo, prNumber)
+	}
 	if err != nil {
 		return fmt.Errorf("list pr files: %w", err)
 	}

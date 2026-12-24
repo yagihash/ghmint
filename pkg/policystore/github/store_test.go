@@ -482,3 +482,60 @@ func TestFetch_OversizedPolicyRejected(t *testing.T) {
 		t.Fatal("expected error for a policy file over the size limit")
 	}
 }
+
+// Reinstalling the App revokes the cached token and changes the installation
+// ID. The next fetch has to notice, not fail until the cache expires.
+func TestFetch_Reinstalled(t *testing.T) {
+	var id atomic.Int64
+	var contents atomic.Int32
+	var reject atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cur := id.Load()
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/installation"):
+			json.NewEncoder(w).Encode(map[string]any{"id": cur})
+		case strings.HasSuffix(r.URL.Path, "/access_tokens"):
+			if r.URL.Path != fmt.Sprintf("/app/installations/%d/access_tokens", cur) {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.WriteHeader(http.StatusCreated)
+			json.NewEncoder(w).Encode(map[string]any{"token": fmt.Sprintf("tok-%d", cur)})
+		default:
+			contents.Add(1)
+			if reject.Load() || r.Header.Get("Authorization") != fmt.Sprintf("Bearer tok-%d", cur) {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			json.NewEncoder(w).Encode(map[string]any{
+				"content":  base64.StdEncoding.EncodeToString([]byte("package ghmint")),
+				"encoding": "base64",
+			})
+		}
+	}))
+	defer srv.Close()
+	store := newTestStore(t, srv)
+	ctx := context.Background()
+
+	id.Store(100)
+	if _, err := store.Fetch(ctx, "org/repo", "before"); err != nil {
+		t.Fatal(err)
+	}
+	id.Store(200)
+	if _, err := store.Fetch(ctx, "org/repo", "after"); err != nil {
+		t.Fatalf("after the reinstall: %v", err)
+	}
+	if n := contents.Load(); n != 3 {
+		t.Errorf("made %d contents requests, want 3", n)
+	}
+
+	// A token that is still rejected is retried once and is GitHub's failure.
+	reject.Store(true)
+	_, err := store.Fetch(ctx, "org/repo", "rejected")
+	if !errors.Is(err, policystore.ErrUpstream) {
+		t.Errorf("err = %v, want ErrUpstream", err)
+	}
+	if n := contents.Load(); n != 5 {
+		t.Errorf("made %d contents requests in all, want 5", n)
+	}
+}
