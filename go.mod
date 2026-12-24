@@ -6,7 +6,7 @@ require (
 	cloud.google.com/go/kms v1.38.0
 	github.com/coreos/go-oidc/v3 v3.22.0
 	github.com/kelseyhightower/envconfig v1.4.0
-	github.com/open-policy-agent/opa v1.23.2
+	github.com/open-policy-agent/opa v1.23.3
 	golang.org/x/oauth2 v0.38.0
 	google.golang.org/protobuf v1.36.12
 )
