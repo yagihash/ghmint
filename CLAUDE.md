@@ -29,7 +29,7 @@ OIDC ID Token の検証（署名・`aud`・`exp`・`iat`）はフレームワー
 |---|---|
 | `pkg/signer` | `Signer` インターフェース定義のみ |
 | `pkg/signer/kms` | KMS を使った `Signer` 実装（production 用）。`Close()` で gRPC クライアントを解放する |
-| `internal/signer` | ローカル RSA 秘密鍵を使った `Signer` 実装（開発用） |
+| `internal/signer` | ローカル RSA 秘密鍵を使った `Signer` 実装。現在はどこからも使われていない（`main.go` は常に KMS を使う） |
 | `internal/oidc` | OIDC JWT 検証（署名・`aud`・`exp`・`iat`）、コア・差し替え不可。discovery は issuer 単位で直列化し、discovery / JWKS 取得は 10 秒タイムアウト付き |
 | `pkg/verifier` | `Verifier` インターフェース定義 + `DenialError` 型 |
 | `pkg/verifier/rego` | Rego ポリシーを使った `Verifier` 実装。パースは `regocaps.ParseModule`（上限付き）を通し、評価は 5 秒タイムアウト付き |
@@ -115,10 +115,12 @@ plain token（`TokenForOwner`）のキャッシュは `owner` キーで共有さ
 ## App API
 
 ```go
+installClient := installation.New("123456", kmsSigner) // App ID と Signer はここで渡す
+
 cfg := app.Config{
-    AppID:          "123456",
     Audience:       "sts.example.com",
-    Signer:         kmsSigner,
+    AllowedIssuers: []string{"https://token.actions.githubusercontent.com"},
+    Installation:   installClient,
     Verifier:       regoVerifier,
     Logger:         logger,
     WebhookHandler: webhookHandler, // オプション: nil なら /webhook ルート未登録
@@ -132,6 +134,12 @@ a.Serve(":8080")
 ```
 
 `App` は「ghmint サービス」そのものを表す型であり、HTTP サーバーに留まらずサービスを構成するコンポーネント全体を束ねる。`app.Config` は `Validate()` メソッドを持ち、`app.New` の内部で呼ばれる。複数フィールドの検証エラーは `errors.Join` でまとめて返す。
+
+`AllowedIssuers` は必須。トークンの検証前に issuer へ discovery を行うため、制限がないと呼び出し側が任意のホストへ HTTPS リクエストを送らせることができる（SSRF）。前段で呼び出し元を制限している場合だけ、明示的に `AllowAnyIssuer: true` とする。
+
+#### シャットダウン
+
+`main.go` の `serve` は、シグナルを受けたら `Shutdown`（処理中のリクエストを最大 6 秒待つ）→ webhook の context をキャンセル → `Handler.Wait()`（中断した check run を最大 3 秒で閉じる）の順で止め、Cloud Run の猶予 10 秒に収める。`http.Server` の `Serve` は `Shutdown` の完了を待たずに戻るので、それだけでプロセスを終了してはならない。
 
 `WebhookHandler` は `http.Handler` として pluggable。`Signer`・`Verifier` と同じ注入パターン。`pkg/app` は `internal/webhook` を import しない。
 
@@ -194,6 +202,8 @@ Content-Type: application/json
 
 403 はポリシーが deny した場合だけでなく、ポリシーが存在しない・Rego 構文エラー・必須ルール欠如・`scope=org/repo` なのに `repositories` が defined など、ポリシー起因のあらゆる失敗に統一して使う。
 任意の OIDC プロバイダーを受け入れる設計上、有効なトークン保持者がポリシーの存在を列挙できてしまう問題への対策。詳細はサーバーログで確認する。
+
+トークン発行の要求を GitHub が 404（選ばれた App が owner に未インストール）または 422（App が持たない権限やリポジトリの要求）で拒否した場合も、ポリシー起因として 403 にする。それ以外の発行失敗は 500。
 
 `DenialError.Upstream` は GitHub 側の障害（5xx・401・403・429・ネットワークエラーなど）でのみ `true` になり、error レベルで記録する。App が未インストールの owner（404）やポリシーファイル無し（404）は呼び出し側が任意に起こせるため、通常の deny として warn レベルで記録する。
 
@@ -274,7 +284,7 @@ Check Run 名: `ghmint / policy validation`
 
 ## 複数の GitHub App
 
-`STS_APP_ID` + `STS_KMS_*` は `default` という名前の App として扱う（後方互換）。追加の App は `STS_APPS=name1,name2` で名前を列挙し、名前ごとに `STS_APP_<NAME>_ID` と `STS_APP_<NAME>_KMS_{PROJECT_ID,LOCATION,KEYRING_ID,KEY_ID,KEY_VERSION}` を設定する（`<NAME>` は大文字化・`-` → `_`）。名前は `[a-z][a-z0-9-]{0,31}`、`default` は予約語。envconfig は prefix 無しのキーにフォールバックするため、追加 App の変数は `os.LookupEnv` で読む（`internal/config`）。
+`STS_APP_ID` + `STS_KMS_*` は `default` という名前の App として扱う（後方互換）。追加の App は `STS_APPS=name1,name2` で名前を列挙し、名前ごとに `STS_APP_<NAME>_ID` と `STS_APP_<NAME>_KMS_{PROJECT_ID,LOCATION,KEYRING_ID,KEY_ID,KEY_VERSION}` を設定する（`<NAME>` は大文字化・`-` → `_`）。名前は `[a-z][a-z0-9-]{0,31}`、`default` は予約語。envconfig は `envconfig:"NAME"` タグがあると prefix 無しのキーにフォールバックするため、`Config` ではタグを使わず `split_words` で名前を導く（例外は Cloud Run が設定する `PORT`）。追加 App の変数は `os.LookupEnv` で読む（`internal/config`）。
 
 - `main.go` が App ごとに KMS Signer と `installation.Client` を作る（キャッシュは App ごとに独立）
 - `default` の Client が policystore・webhook に使われ、`pkg/app` の `Config.Installation` になる。他は `Config.Apps`（`map[string]*installation.Client`、`default` は予約）
@@ -384,14 +394,18 @@ issuer := "https://token.actions.githubusercontent.com"
 permissions := {"contents": "read"}
 
 allow if {
-    input.repository == "yagihash/app"
+    input.repository_id == "123456789" # yagihash/app
     input.ref == "refs/heads/main"
 }
 ```
+
+リポジトリや owner は、名前ではなく ID（`repository_id` / `repository_owner_id`、文字列）で照合する。名前は改名や削除のあとに第三者が取得できる。
+
+ポリシーが要求できる権限に制限はない。App に organization 権限を与えると、App がインストールされたどのリポジトリのポリシーからでも要求できる（意図した仕様。README に注意を書いている）。
 
 ## デプロイモデル（リファレンス実装）
 
 - **実行環境**: Google Cloud Run
 - **ロギング**: Cloud Logging
-- **秘密鍵管理**: Google Cloud KMS（開発時は `internal/signer` の RSA ファイル signer を使用）
+- **秘密鍵管理**: Google Cloud KMS（開発時も同じ。`internal/signer` の RSA ファイル signer を選ぶ設定は無い）
 - **コンテナ**: `gcr.io/distroless/static-debian12:nonroot`

@@ -129,7 +129,7 @@ Policies live alongside the code they protect — each repository (or organizati
 
 ## Configuration
 
-All environment variables use the `STS_` prefix.
+All environment variables use the `STS_` prefix. Unprefixed names are not read, except for `PORT`, which Cloud Run sets and which is used when `STS_PORT` is not.
 
 | Variable | Required | Default | Description |
 |---|---|---|---|
@@ -204,6 +204,10 @@ package ghmint
 | An empty list from a condition, a `default` or a computation | No token is issued |
 | `["org/a", "org/b"]` | Exactly the listed repositories |
 
+**`permissions`:**
+
+> **Note:** ghmint does not restrict which permissions a policy may ask for. That includes the App's organization permissions (`members`, `organization_administration` and so on), which are not limited to the repositories of the token: if the App has them, whoever can merge a policy into **any** repository the App is installed on can issue a token with them. Grant the App only what every policy author may use, and put organization permissions in a separate App that is installed only where needed.
+
 **`app`:**
 
 The token is issued by the selected App, from its installation on the owner in `scope`. `permissions` and `repositories` behave exactly as without `app`. Policy files themselves are always fetched with the `default` App.
@@ -230,9 +234,15 @@ issuer := "https://token.actions.githubusercontent.com"
 permissions := {"contents": "read"}
 
 allow if {
-    input.repository == "myorg/myrepo"
+    input.repository_id == "123456789" # myorg/myrepo
     input.ref == "refs/heads/main"
 }
+```
+
+Match repositories and owners by ID (`repository_id`, `repository_owner_id`), not by name: a name can be taken over by someone else after a rename or a deletion, an ID cannot. The IDs are strings in the token. To look them up:
+
+```sh
+gh api repos/myorg/myrepo --jq '.id, .owner.id'
 ```
 
 **Limits:**
@@ -269,10 +279,11 @@ import (
 installClient := installation.New(appID, mySigner)
 
 a, err := app.New(app.Config{
-    Audience:     "my-sts.example.com",
-    Installation: installClient,
-    Logger:       myLogger,
-    Verifier:     myVerifier, // implements pkg/verifier.Verifier
+    Audience:       "my-sts.example.com",
+    AllowedIssuers: []string{"https://token.actions.githubusercontent.com"},
+    Installation:   installClient,
+    Logger:         myLogger,
+    Verifier:       myVerifier, // implements pkg/verifier.Verifier
 })
 if err != nil {
     log.Fatal(err)

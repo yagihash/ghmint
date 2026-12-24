@@ -22,6 +22,8 @@ permissions := {"contents": "read"}
 repositories := ["myorg/shared-lib", "myorg/common-config"]
 
 allow if {
-    startswith(input.repository, "myorg/")
+    # The ID of myorg: gh api users/myorg --jq .id
+    # Unlike the name, it cannot be taken over by another account.
+    input.repository_owner_id == "1234567"
     input.ref == "refs/heads/main"
 }
