@@ -37,6 +37,7 @@ OIDC ID Token の検証（署名・`aud`・`exp`・`iat`）はフレームワー
 | `pkg/policystore/github` | GitHub リポジトリから Rego ファイルを取得する `PolicyStore` 実装。`pkg/installation.Client` を使って認証する |
 | `pkg/installation` | GitHub App 認証クライアント。JWT 署名・installation ID・installation token 取得（キャッシュ付き）を提供。`TokenForOwner(ctx, owner) (string, error)` に加え、`IssueToken(ctx, owner, permissions, repositories) (IssueResult, error)` でユーザー向け Installation Access Token を発行する |
 | `internal/regocaps` | ポリシーに許可する built-in（`SafeCapabilities`）、ポリシーファイルの上限（`ParseModule`）、ポリシー名とファイルパスの対応（`PolicyPath` / `PolicyName`）。PR チェックとランタイムの両方が使う |
+| `internal/ghlimit` | GitHub API のレート制限への対応（制限中の応答の判定、呼び出しの停止、404 の予算）。`pkg/installation` と `pkg/policystore/github` が使う |
 | `internal/webhook` | GitHub `pull_request` webhook を受信し、`.github/ghmint/*.rego` の静的バリデーションを行い、GitHub Checks API で結果を報告する |
 | `pkg/app` | サービス全体を束ねる `App` 型。OIDC 検証・Token 発行・HTTP サーバーを内部で構築する。HTTP ハンドラは unexported |
 | `tools/gen-permissions` | GitHub REST API OpenAPI spec（`components/schemas/app-permissions`）から `internal/webhook/permissions_gen.go` を生成する |
@@ -73,8 +74,18 @@ main.go が組み立てる実装:
 `owner` / `repo` は呼び出し側が任意に指定できるため、キャッシュは次の方針で守る:
 
 - キーの `owner` / `repo` は小文字に正規化する（GitHub の名前は大文字小文字を区別しない）
+- 取得できたポリシーと 404 は別のマップに置く（存在しない名前の連打で、実在するポリシーを追い出させない）
 - 各マップは 1024 エントリを上限とし、超える場合は期限切れ → 任意のエントリの順に削除する
 - 404 は 30 秒だけ記憶し、存在しない owner・ポリシー名の連打で GitHub API のレート制限を消費させない。5xx やネットワークエラーは記憶しない
+
+#### GitHub API のレート制限（`internal/ghlimit`）
+
+ポリシーの取得は、installation 単位のレート制限（毎時 5,000 回から）を、発行済みのトークンすべてと分け合う。404 の記憶だけでは名前を変えながらの連打を防げないため、次の 2 つを加える。どちらもプロセス内の状態で、インスタンスごとに独立している。
+
+- **ミスの予算**: ポリシーの取得が 404 で終わるのは、owner ごとに毎分 20 回まで。使い切っている間は、以前に取得できたポリシーだけを GitHub に問い合わせ、それ以外は呼ばずに deny（warn）する。起動直後のインスタンスでは、攻撃を受けている間、正当なポリシーの初回の取得も拒否されうる。このトレードオフは受け入れている。並行するリクエストは判定をすり抜けるので、同時実行数の分だけ超えることがある
+- **制限中は呼ばない**: 403 / 429 がレート制限によるものなら、`Retry-After` または `X-RateLimit-Reset` まで（無ければ 1 分、最長 1 時間）その owner のポリシー取得を止める。その間は `ErrUpstream`。キャッシュが有効なポリシーは使えるが、期限切れのものは使わない（fail-closed）。App 自身のレート制限を使う installation の検索（`/users/{owner}/installation`）も同じ扱いで、こちらは全 owner 共通
+
+存在しない owner 名の連打には、404 の 30 秒の記憶と後者しか効かない。全 owner 共通の予算を置くと、少ないリクエストで無関係な owner の発行を止められてしまうため、置いていない。
 
 #### 内部用 plain token の権限
 
@@ -184,7 +195,7 @@ Content-Type: application/json
 403 はポリシーが deny した場合だけでなく、ポリシーが存在しない・Rego 構文エラー・必須ルール欠如・`scope=org/repo` なのに `repositories` が defined など、ポリシー起因のあらゆる失敗に統一して使う。
 任意の OIDC プロバイダーを受け入れる設計上、有効なトークン保持者がポリシーの存在を列挙できてしまう問題への対策。詳細はサーバーログで確認する。
 
-`DenialError.Upstream` は GitHub 側の障害（5xx・ネットワークエラー・認証失敗など）でのみ `true` になり、error レベルで記録する。App が未インストールの owner（404）やポリシーファイル無し（404）は呼び出し側が任意に起こせるため、通常の deny として warn レベルで記録する。
+`DenialError.Upstream` は GitHub 側の障害（5xx・401・403・429・ネットワークエラーなど）でのみ `true` になり、error レベルで記録する。App が未インストールの owner（404）やポリシーファイル無し（404）は呼び出し側が任意に起こせるため、通常の deny として warn レベルで記録する。
 
 実装上は `Verifier.Verify` が `*verifier.DenialError` を返した場合に 403 を返す。`DenialError` は人間向けの `Reason` フィールドを持ち、サーバーログに記録する。クライアントには理由を開示しない。
 

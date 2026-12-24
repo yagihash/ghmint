@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/yagihash/ghmint/internal/ghlimit"
 	"github.com/yagihash/ghmint/internal/regocaps"
 	"github.com/yagihash/ghmint/pkg/installation"
 	"github.com/yagihash/ghmint/pkg/policystore"
@@ -22,6 +23,13 @@ const (
 	maxErrorBodyBytes    = 512 * 1024
 	maxResponseBodyBytes = 1 * 1024 * 1024
 	defaultHTTPTimeout   = 10 * time.Second
+
+	// maxMissesPerOwner is how many lookups a minute may end in "no such
+	// policy" for one owner. Beyond it, only policies that are known to exist
+	// are looked up, so that guessed names cannot use up the installation's
+	// rate limit (5,000 requests an hour at the least).
+	maxMissesPerOwner = 20
+	missWindow        = time.Minute
 )
 
 // errPolicyNotFound marks a 404 from the Contents API so Fetch can remember it.
@@ -69,6 +77,8 @@ type RepoPolicyStore struct {
 	installClient *installation.Client
 	httpClient    *http.Client
 	cache         *policyCache
+	limited       ghlimit.Gate    // owners whose rate limit is used up
+	misses        *ghlimit.Budget // lookups that found no policy, by owner
 }
 
 // NewRepoPolicyStore creates a RepoPolicyStore using the provided installation.Client for auth.
@@ -77,6 +87,7 @@ func NewRepoPolicyStore(client *installation.Client, opts ...Option) *RepoPolicy
 		installClient: client,
 		httpClient:    &http.Client{Timeout: defaultHTTPTimeout},
 		cache:         newPolicyCache(),
+		misses:        ghlimit.NewBudget(maxMissesPerOwner, missWindow),
 	}
 	for _, opt := range opts {
 		opt(r)
@@ -105,11 +116,20 @@ func (r *RepoPolicyStore) Fetch(ctx context.Context, scope, policy string) ([]by
 	// them to keep one cache entry per repository.
 	cacheKey := strings.ToLower(repo) + ":" + path
 
-	if cached, ok := r.cache.get(cacheKey); ok {
-		return cached.content, cached.err
+	if content, err, ok := r.cache.get(cacheKey); ok {
+		return content, err
 	}
 
 	owner, _, _ := strings.Cut(repo, "/")
+	now := time.Now()
+	if until, closed := r.limited.Closed(owner, now); closed {
+		return nil, fmt.Errorf("%w: rate limit of the installation on %s is used up; not calling github until %s",
+			policystore.ErrUpstream, owner, until.UTC().Format(time.RFC3339))
+	}
+	if r.misses.Exhausted(owner, now) && !r.cache.isKnown(cacheKey) {
+		return nil, fmt.Errorf("too many lookups of missing policies for %s: only policies fetched before are looked up for now", owner)
+	}
+
 	token, err := r.token(ctx, owner)
 	if err != nil {
 		return nil, err
@@ -127,6 +147,7 @@ func (r *RepoPolicyStore) Fetch(ctx context.Context, scope, policy string) ([]by
 	}
 	if err != nil {
 		if errors.Is(err, errPolicyNotFound) {
+			r.misses.Spend(owner, time.Now())
 			r.cache.setNotFound(cacheKey, err)
 		}
 		return nil, err
@@ -185,8 +206,17 @@ func (r *RepoPolicyStore) getFileContent(ctx context.Context, token, repo, path 
 		if resp.StatusCode == http.StatusNotFound {
 			return nil, fmt.Errorf("github api returned %d: %w: %s", resp.StatusCode, errPolicyNotFound, string(body))
 		}
-		if resp.StatusCode == http.StatusUnauthorized {
+		now := time.Now()
+		if until, limited := ghlimit.PausedUntil(resp.StatusCode, resp.Header, string(body), now); limited {
+			r.limited.Close(ownerName, until, now)
+		}
+		switch resp.StatusCode {
+		case http.StatusUnauthorized:
 			return nil, fmt.Errorf("github api returned %d: %w: %w: %s", resp.StatusCode, policystore.ErrUpstream, errTokenRejected, string(body))
+		case http.StatusForbidden, http.StatusTooManyRequests:
+			// A used-up rate limit, or an App without the permission it needs.
+			// Neither says anything about the policy.
+			return nil, fmt.Errorf("github api returned %d: %w: %s", resp.StatusCode, policystore.ErrUpstream, string(body))
 		}
 		return nil, fmt.Errorf("github api returned %d: %s", resp.StatusCode, string(body))
 	}

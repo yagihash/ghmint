@@ -3,6 +3,8 @@ package github
 import (
 	"sync"
 	"time"
+
+	"github.com/yagihash/ghmint/internal/ghlimit"
 )
 
 const (
@@ -12,65 +14,83 @@ const (
 	// it every such request costs a GitHub API call against the installation's
 	// rate limit.
 	notFoundTTL = 30 * time.Second
-	// maxCacheEntries bounds the cache. Keys are derived from caller-supplied
-	// scope and policy names, so it must not grow without limit.
+	// maxCacheEntries bounds each map. Keys are derived from caller-supplied
+	// scope and policy names, so they must not grow without limit.
 	maxCacheEntries = 1024
 )
 
+// policyCache remembers policy files and the absence of them. The two are
+// kept apart so that requests for made-up names cannot evict real policies.
 type policyCache struct {
-	mu      sync.Mutex
-	entries map[string]policyCacheEntry
+	mu       sync.Mutex
+	policies map[string]policyEntry
+	missing  map[string]missingEntry
+	// known holds the policies that were there when last fetched. It has no
+	// expiry: it only decides who may still ask GitHub once the budget for
+	// missing files is used up.
+	known map[string]struct{}
 }
 
-// policyCacheEntry holds either a policy file's content or, when err is
-// non-nil, the remembered failure to fetch it.
-type policyCacheEntry struct {
+type policyEntry struct {
 	content []byte
-	err     error
 	exp     time.Time
 }
 
+type missingEntry struct {
+	err error
+	exp time.Time
+}
+
 func newPolicyCache() *policyCache {
-	return &policyCache{entries: make(map[string]policyCacheEntry)}
-}
-
-func (c *policyCache) get(key string) (policyCacheEntry, bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	e, ok := c.entries[key]
-	if !ok || time.Now().After(e.exp) {
-		return policyCacheEntry{}, false
+	return &policyCache{
+		policies: make(map[string]policyEntry),
+		missing:  make(map[string]missingEntry),
+		known:    make(map[string]struct{}),
 	}
-	return e, true
 }
 
-func (c *policyCache) set(key string, content []byte) {
-	c.put(key, policyCacheEntry{content: content}, policyTTL)
-}
-
-func (c *policyCache) setNotFound(key string, err error) {
-	c.put(key, policyCacheEntry{err: err}, notFoundTTL)
-}
-
-func (c *policyCache) put(key string, e policyCacheEntry, ttl time.Duration) {
+// get returns the remembered content of a policy file, or the remembered
+// failure to find it. It reports false when neither is known.
+func (c *policyCache) get(key string) ([]byte, error, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	now := time.Now()
-	if len(c.entries) >= maxCacheEntries {
-		// Drop expired entries first; if the cache is still full, drop
-		// arbitrary ones. Evicting a live entry only costs a refetch.
-		for k, v := range c.entries {
-			if now.After(v.exp) {
-				delete(c.entries, k)
-			}
-		}
-		for k := range c.entries {
-			if len(c.entries) < maxCacheEntries {
-				break
-			}
-			delete(c.entries, k)
-		}
+	if e, ok := c.policies[key]; ok && now.Before(e.exp) {
+		return e.content, nil, true
 	}
-	e.exp = now.Add(ttl)
-	c.entries[key] = e
+	if e, ok := c.missing[key]; ok && now.Before(e.exp) {
+		return nil, e.err, true
+	}
+	return nil, nil, false
+}
+
+func (c *policyCache) set(key string, content []byte) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	now := time.Now()
+	delete(c.missing, key)
+	ghlimit.MakeRoom(c.policies, maxCacheEntries, func(e policyEntry) bool { return !now.Before(e.exp) })
+	c.policies[key] = policyEntry{content: content, exp: now.Add(policyTTL)}
+	if _, ok := c.known[key]; !ok {
+		ghlimit.MakeRoom(c.known, maxCacheEntries, func(struct{}) bool { return false })
+		c.known[key] = struct{}{}
+	}
+}
+
+func (c *policyCache) setNotFound(key string, err error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	now := time.Now()
+	delete(c.policies, key)
+	delete(c.known, key)
+	ghlimit.MakeRoom(c.missing, maxCacheEntries, func(e missingEntry) bool { return !now.Before(e.exp) })
+	c.missing[key] = missingEntry{err: err, exp: now.Add(notFoundTTL)}
+}
+
+// isKnown reports whether the policy was there when it was last fetched.
+func (c *policyCache) isKnown(key string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	_, ok := c.known[key]
+	return ok
 }

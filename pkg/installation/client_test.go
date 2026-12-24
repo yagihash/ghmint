@@ -669,3 +669,28 @@ func TestInvalidateToken(t *testing.T) {
 		t.Errorf("token = %q, want the cached %q", got, fresh)
 	}
 }
+
+// Once GitHub says the App's rate limit is used up, lookups wait for the
+// reset instead of asking again on every request.
+func TestInstallationLookup_RateLimited(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Retry-After", "60")
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer srv.Close()
+	c := newTestClient(t, srv)
+	for i := range 3 {
+		owner := fmt.Sprintf("org%d", i)
+		if _, err := c.TokenForOwner(context.Background(), owner); err == nil || IsNotFound(err) {
+			t.Errorf("TokenForOwner: err = %v", err)
+		}
+		if _, err := c.IssueToken(context.Background(), owner, nil, nil); err == nil || IsNotFound(err) {
+			t.Errorf("IssueToken: err = %v", err)
+		}
+	}
+	if n := calls.Load(); n != 1 {
+		t.Errorf("made %d lookups, want 1", n)
+	}
+}

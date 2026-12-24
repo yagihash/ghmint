@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/yagihash/ghmint/internal/ghlimit"
 	"github.com/yagihash/ghmint/pkg/signer"
 )
 
@@ -58,6 +59,9 @@ type Client struct {
 	signer     signer.Signer
 	httpClient *http.Client
 	cache      *cache
+	// lookups is closed while GitHub refuses installation lookups because of
+	// the App's own rate limit, which all owners share (hence one key).
+	lookups ghlimit.Gate
 	// tokenPermissions restricts the token returned by TokenForOwner.
 	// nil requests every permission the App has.
 	tokenPermissions map[string]string
@@ -231,6 +235,13 @@ func (c *Client) signJWT(ctx context.Context) (string, error) {
 }
 
 func (c *Client) installationID(ctx context.Context, jwt, owner string) (int64, error) {
+	if until, closed := c.lookups.Closed("", time.Now()); closed {
+		return 0, &APIError{
+			StatusCode: http.StatusTooManyRequests,
+			Message:    "rate limit of the App is used up; not calling github until " + until.UTC().Format(time.RFC3339),
+		}
+	}
+
 	reqURL := fmt.Sprintf("https://api.github.com/users/%s/installation", url.PathEscape(owner))
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
 	if err != nil {
@@ -246,6 +257,10 @@ func (c *Client) installationID(ctx context.Context, jwt, owner string) (int64, 
 
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyBytes))
+		now := time.Now()
+		if until, limited := ghlimit.PausedUntil(resp.StatusCode, resp.Header, string(body), now); limited {
+			c.lookups.Close("", until, now)
+		}
 		return 0, &APIError{StatusCode: resp.StatusCode, Message: string(body)}
 	}
 

@@ -467,9 +467,142 @@ func TestPolicyCache_Bounded(t *testing.T) {
 	c := newPolicyCache()
 	for i := range maxCacheEntries * 2 {
 		c.set(fmt.Sprintf("org/repo-%d:p", i), []byte("x"))
+		c.setNotFound(fmt.Sprintf("org/repo-%d:missing", i), errPolicyNotFound)
 	}
-	if n := len(c.entries); n > maxCacheEntries {
-		t.Errorf("cache grew to %d entries, limit is %d", n, maxCacheEntries)
+	for name, n := range map[string]int{"policies": len(c.policies), "missing": len(c.missing), "known": len(c.known)} {
+		if n > maxCacheEntries {
+			t.Errorf("%s grew to %d entries, limit is %d", name, n, maxCacheEntries)
+		}
+	}
+}
+
+// Requests for made-up names must not push real policies out of the cache.
+func TestPolicyCache_MissesDoNotEvictPolicies(t *testing.T) {
+	c := newPolicyCache()
+	c.set("org/repo:real", []byte("x"))
+	for i := range maxCacheEntries * 2 {
+		c.setNotFound(fmt.Sprintf("org/repo:%d", i), errPolicyNotFound)
+	}
+	if content, err, ok := c.get("org/repo:real"); !ok || err != nil || string(content) != "x" {
+		t.Errorf("the policy was evicted: ok=%v err=%v", ok, err)
+	}
+	c.setNotFound("org/repo:real", errPolicyNotFound)
+	if _, err, _ := c.get("org/repo:real"); err == nil || c.isKnown("org/repo:real") {
+		t.Error("a deleted policy is still served or known")
+	}
+}
+
+// contentsServer serves the App auth flow and hands Contents API requests to
+// contents, counting them.
+func contentsServer(t *testing.T, contents http.HandlerFunc) (*RepoPolicyStore, *atomic.Int32) {
+	t.Helper()
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/access_tokens"):
+			w.WriteHeader(http.StatusCreated)
+			json.NewEncoder(w).Encode(map[string]any{"token": "tok"})
+		case strings.HasSuffix(r.URL.Path, "/installation"):
+			json.NewEncoder(w).Encode(map[string]any{"id": 1})
+		default:
+			calls.Add(1)
+			contents(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return newTestStore(t, srv), &calls
+}
+
+func servePolicy(w http.ResponseWriter) {
+	json.NewEncoder(w).Encode(map[string]any{
+		"content":  base64.StdEncoding.EncodeToString([]byte("package ghmint")),
+		"encoding": "base64",
+	})
+}
+
+func TestFetch_MissBudget(t *testing.T) {
+	store, calls := contentsServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "/real") {
+			servePolicy(w)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	})
+	ctx := context.Background()
+	if _, err := store.Fetch(ctx, "org/repo", "real"); err != nil {
+		t.Fatal(err)
+	}
+	// Varying the repository or the case of the owner does not help.
+	for i := range 200 {
+		scope := []string{"org/repo", "ORG/repo", fmt.Sprintf("org/r%d", i)}[i%3]
+		_, err := store.Fetch(ctx, scope, fmt.Sprintf("guess%d", i))
+		if err == nil || errors.Is(err, policystore.ErrUpstream) {
+			t.Fatalf("guess %d: err = %v, want a plain denial", i, err)
+		}
+	}
+	if n := calls.Load(); n != 1+maxMissesPerOwner {
+		t.Errorf("made %d contents calls, want %d", n, 1+maxMissesPerOwner)
+	}
+
+	// A policy that was fetched before is still refreshed.
+	store.cache.mu.Lock()
+	clear(store.cache.policies)
+	store.cache.mu.Unlock()
+	if _, err := store.Fetch(ctx, "org/repo", "real"); err != nil {
+		t.Errorf("a known policy was refused: %v", err)
+	}
+	// One that was not is refused for now, and other owners are unaffected.
+	if _, err := store.Fetch(ctx, "org/repo", "real2"); err == nil {
+		t.Error("expected an unknown policy to be refused")
+	}
+	if _, err := store.Fetch(ctx, "other/repo", "real2"); err != nil {
+		t.Errorf("another owner was refused: %v", err)
+	}
+}
+
+func TestFetch_RateLimited(t *testing.T) {
+	var limited atomic.Bool
+	store, calls := contentsServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		if limited.Load() {
+			w.Header().Set("X-RateLimit-Remaining", "0")
+			w.Header().Set("X-RateLimit-Reset", fmt.Sprint(time.Now().Add(time.Hour).Unix()))
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		servePolicy(w)
+	})
+	ctx := context.Background()
+	if _, err := store.Fetch(ctx, "org/repo", "cached"); err != nil {
+		t.Fatal(err)
+	}
+	limited.Store(true)
+	for i := range 5 {
+		if _, err := store.Fetch(ctx, "org/repo", fmt.Sprintf("p%d", i)); !errors.Is(err, policystore.ErrUpstream) {
+			t.Fatalf("err = %v, want ErrUpstream", err)
+		}
+	}
+	if n := calls.Load(); n != 2 {
+		t.Errorf("made %d contents calls, want 2: none while the limit is used up", n)
+	}
+	if _, err := store.Fetch(ctx, "org/repo", "cached"); err != nil {
+		t.Errorf("a cached policy was refused: %v", err)
+	}
+}
+
+// A missing permission is a configuration problem, not a denial, and does not
+// stop further calls.
+func TestFetch_ForbiddenIsUpstream(t *testing.T) {
+	store, calls := contentsServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		w.Write([]byte(`{"message":"Resource not accessible by integration"}`))
+	})
+	for range 2 {
+		if _, err := store.Fetch(context.Background(), "org/repo", "p"); !errors.Is(err, policystore.ErrUpstream) {
+			t.Fatalf("err = %v, want ErrUpstream", err)
+		}
+	}
+	if n := calls.Load(); n != 2 {
+		t.Errorf("made %d contents calls, want 2", n)
 	}
 }
 
