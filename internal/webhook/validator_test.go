@@ -5,6 +5,9 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/yagihash/ghmint/internal/regocaps"
 )
 
 // testApps are the registered App names used by the validator tests.
@@ -251,5 +254,83 @@ func TestValidateRegoFile_DoesNotEvaluate(t *testing.T) {
 	}
 	if len(result.Warnings) != 2 {
 		t.Errorf("expected warnings for computed permissions and app, got %v", result.Warnings)
+	}
+}
+
+// A pull request must not be able to keep a validation slot busy. Without the
+// limits of internal/regocaps the files below take from ten seconds to minutes
+// to compile, and the compiler cannot be cancelled.
+func TestValidateRegoFile_Limits(t *testing.T) {
+	const anyLine = -1
+	base := "package ghmint\nissuer := \"x\"\nallow := true\npermissions := {\"contents\": \"read\"}\n"
+	tests := []struct {
+		name     string
+		extra    string
+		want     string
+		wantLine int
+	}{
+		{
+			name:     "comprehensions nested 16 deep",
+			extra:    "x := " + strings.Repeat("[y | y := ", 16) + "1" + strings.Repeat("]", 16) + "\n",
+			want:     "comprehensions are nested 16 deep",
+			wantLine: 5,
+		},
+		{
+			name:  "rule body with 1500 expressions",
+			extra: "x if {" + strings.Repeat("\n\tinput.a == 1", 1500) + "\n}\n",
+			want:  "policy is too large",
+		},
+		{
+			name:     "arrays nested 5000 deep",
+			extra:    "x := " + strings.Repeat("[\n", 5000) + "1" + strings.Repeat("]\n", 5000),
+			want:     "nested too deeply",
+			wantLine: anyLine,
+		},
+		{
+			name:     "a line over the limit",
+			extra:    "x := \"" + strings.Repeat("a", regocaps.MaxLineBytes) + "\"\n",
+			want:     "line is",
+			wantLine: 5,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			start := time.Now()
+			result := validateRegoFile("policy.rego", []byte(base+tt.extra), true, testApps)
+			if d := time.Since(start); d > time.Second {
+				t.Errorf("validation took %s; the limits should reject this before compiling", d)
+			}
+			if len(result.Errors) != 1 || !strings.Contains(result.Errors[0].Message, tt.want) {
+				t.Fatalf("expected one error containing %q, got %v", tt.want, result.Errors)
+			}
+			if got := result.Errors[0].Line; tt.wantLine == anyLine {
+				if got <= 0 {
+					t.Errorf("Line = %d, want the line where the nesting got too deep", got)
+				}
+			} else if got != tt.wantLine {
+				t.Errorf("Line = %d, want %d", got, tt.wantLine)
+			}
+		})
+	}
+}
+
+// A few kilobytes of input can produce thousands of syntax errors.
+func TestValidateRegoFile_SyntaxErrorsAreCapped(t *testing.T) {
+	var b strings.Builder
+	b.WriteString("package ghmint\nx := ")
+	for i := range 5000 {
+		if i%100 == 99 {
+			b.WriteString("\n")
+		}
+		b.WriteString(`"a" `)
+	}
+	b.WriteString("\n")
+
+	result := validateRegoFile("policy.rego", []byte(b.String()), true, testApps)
+	if len(result.Errors) != maxParseFindings+1 {
+		t.Fatalf("expected %d errors, got %d", maxParseFindings+1, len(result.Errors))
+	}
+	if last := result.Errors[maxParseFindings].Message; !strings.Contains(last, "more syntax errors are not shown") {
+		t.Errorf("unexpected last error: %s", last)
 	}
 }

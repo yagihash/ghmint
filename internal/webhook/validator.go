@@ -3,6 +3,7 @@
 package webhook
 
 import (
+	"errors"
 	"fmt"
 	"regexp"
 	"slices"
@@ -10,6 +11,10 @@ import (
 	"github.com/open-policy-agent/opa/v1/ast"
 	"github.com/yagihash/ghmint/internal/regocaps"
 )
+
+// maxParseFindings bounds how many syntax errors of one file are reported.
+// The parser can return thousands for a few kilobytes of input.
+const maxParseFindings = 10
 
 // ValidationResult holds errors and warnings from static Rego validation.
 type ValidationResult struct {
@@ -32,17 +37,28 @@ type Finding struct {
 // The file comes from a pull request and is untrusted, so it is parsed and
 // compiled but never evaluated: evaluation has no memory bound, and a few
 // hundred bytes of Rego can allocate gigabytes. Rule values are read from the
-// AST instead, which only works for values written as constants.
+// AST instead, which only works for values written as constants. Parsing and
+// compiling are bounded by the limits in internal/regocaps.
 // isOrgRepo must be true when the file lives in a repository other than ".github",
 // indicating callers will invoke this policy with org/repo scope.
 // apps lists the registered App names that the "app" rule may select.
 func validateRegoFile(filename string, content []byte, isOrgRepo bool, apps []string) ValidationResult {
 	var result ValidationResult
 
-	module, err := ast.ParseModule(filename, string(content))
+	// ParseModule applies the size and nesting limits around the parser, so
+	// nothing below parses or compiles a file those limits exclude.
+	module, err := regocaps.ParseModule(filename, content)
 	if err != nil {
-		if errs, ok := err.(ast.Errors); ok {
-			for _, e := range errs {
+		if le, ok := errors.AsType[*regocaps.LimitError](err); ok {
+			result.Errors = append(result.Errors, Finding{Line: le.Line, Message: le.Message})
+		} else if errs, ok := errors.AsType[ast.Errors](err); ok {
+			for i, e := range errs {
+				if i == maxParseFindings {
+					result.Errors = append(result.Errors, Finding{
+						Message: fmt.Sprintf("%d more syntax errors are not shown", len(errs)-maxParseFindings),
+					})
+					break
+				}
 				line := 0
 				if e.Location != nil {
 					line = e.Location.Row
@@ -50,7 +66,7 @@ func validateRegoFile(filename string, content []byte, isOrgRepo bool, apps []st
 				result.Errors = append(result.Errors, Finding{Line: line, Message: e.Message})
 			}
 		} else {
-			result.Errors = append(result.Errors, Finding{Message: err.Error()})
+			result.Errors = append(result.Errors, Finding{Message: regocaps.ErrorSummary(err)})
 		}
 		return result
 	}

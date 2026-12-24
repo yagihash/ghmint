@@ -34,6 +34,14 @@ func (v *RegoVerifier) Verify(ctx context.Context, claims map[string]any, scope,
 		}
 	}
 
+	// Parse here instead of handing the source to OPA: ParseModule applies
+	// the size and nesting limits, without which compiling a small file can
+	// take minutes. The evaluation timeout below does not cover compilation.
+	module, err := regocaps.ParseModule("policy.rego", content)
+	if err != nil {
+		return verifier.Result{}, &verifier.DenialError{Reason: "policy: " + regocaps.ErrorSummary(err)}
+	}
+
 	evalCtx, cancel := context.WithTimeout(ctx, evalTimeout)
 	defer cancel()
 
@@ -41,12 +49,12 @@ func (v *RegoVerifier) Verify(ctx context.Context, claims map[string]any, scope,
 	// allowing correct distinction between undefined and defined-empty repositories.
 	rs, err := oparego.New(
 		oparego.Query("data.ghmint"),
-		oparego.Module("policy.rego", string(content)),
+		oparego.ParsedModule(module),
 		oparego.Input(claims),
 		oparego.Capabilities(regocaps.SafeCapabilities()),
 	).Eval(evalCtx)
 	if err != nil {
-		return verifier.Result{}, &verifier.DenialError{Reason: fmt.Sprintf("evaluate policy: %v", err)}
+		return verifier.Result{}, &verifier.DenialError{Reason: "evaluate policy: " + regocaps.ErrorSummary(err)}
 	}
 	if len(rs) == 0 || len(rs[0].Expressions) == 0 {
 		return verifier.Result{}, &verifier.DenialError{Reason: "policy: data.ghmint is undefined (check package declaration)"}

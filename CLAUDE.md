@@ -32,10 +32,11 @@ OIDC ID Token の検証（署名・`aud`・`exp`・`iat`）はフレームワー
 | `internal/signer` | ローカル RSA 秘密鍵を使った `Signer` 実装（開発用） |
 | `internal/oidc` | OIDC JWT 検証（署名・`aud`・`exp`・`iat`）、コア・差し替え不可。discovery は issuer 単位で直列化し、discovery / JWKS 取得は 10 秒タイムアウト付き |
 | `pkg/verifier` | `Verifier` インターフェース定義 + `DenialError` 型 |
-| `pkg/verifier/rego` | Rego ポリシーを使った `Verifier` 実装。評価は 5 秒タイムアウト付き |
+| `pkg/verifier/rego` | Rego ポリシーを使った `Verifier` 実装。パースは `regocaps.ParseModule`（上限付き）を通し、評価は 5 秒タイムアウト付き |
 | `pkg/policystore` | `PolicyStore` インターフェース定義のみ |
 | `pkg/policystore/github` | GitHub リポジトリから Rego ファイルを取得する `PolicyStore` 実装。`pkg/installation.Client` を使って認証する |
 | `pkg/installation` | GitHub App 認証クライアント。JWT 署名・installation ID・installation token 取得（キャッシュ付き）を提供。`TokenForOwner(ctx, owner) (string, error)` に加え、`IssueToken(ctx, owner, permissions, repositories) (IssueResult, error)` でユーザー向け Installation Access Token を発行する |
+| `internal/regocaps` | ポリシーに許可する built-in（`SafeCapabilities`）と、ポリシーファイルの上限（`ParseModule`）。PR チェックとランタイムの両方が使う |
 | `internal/webhook` | GitHub `pull_request` webhook を受信し、`.github/ghmint/*.rego` の静的バリデーションを行い、GitHub Checks API で結果を報告する |
 | `pkg/app` | サービス全体を束ねる `App` 型。OIDC 検証・Token 発行・HTTP サーバーを内部で構築する。HTTP ハンドラは unexported |
 | `tools/gen-permissions` | GitHub REST API OpenAPI spec（`components/schemas/app-permissions`）から `internal/webhook/permissions_gen.go` を生成する |
@@ -221,13 +222,14 @@ OIDC 検証〜ポリシー評価〜トークン発行の共通処理は `pkg/app
 `.github/ghmint/*.rego` に変更がない PR は check run を作成しない。
 
 **バリデーション内容**:
-1. Rego 構文チェック（`ast.ParseModule`）
+1. Rego 構文チェック（`regocaps.ParseModule`）
 2. `package ghmint` 宣言の確認
 3. `issuer`・`allow`・`permissions` 必須ルールの存在確認
 4. `permissions` の key-value 検証（OpenAPI spec 由来のリスト、per-permission の allowed values）。値が定数で書かれたルールのみ対象（条件付きルールや `else` の各分岐も個別に検証）。計算で組み立てる場合は warning
 5. `.github` リポジトリ以外のポリシーで `repositories` ルールが定義されていないかの確認
 6. `app` ルールが登録済みの App 名か（4 と同じく定数のみ対象）
 7. `regocaps.SafeCapabilities()` でのコンパイルチェック。許可されていない built-in の使用は、関数名を明示した error として報告する（許可リストは秘匿情報ではない）
+8. ポリシーの大きさの上限（後述の「ポリシーの大きさの上限」）。超過は、パースやコンパイルの前に error として報告する
 
 `permissions` の valid な key-value は `tools/gen-permissions` で GitHub REST API OpenAPI spec（`components/schemas/app-permissions`）から生成し、`internal/webhook/permissions_gen.go` に保存する。毎週月曜に `.github/workflows/update-permissions.yml` が自動更新する。
 
@@ -236,6 +238,7 @@ Check Run 名: `ghmint / policy validation`
 **PR のポリシーは評価しない**: PR head の Rego は信頼できない入力であり（fork からの PR でも webhook は届く）、評価にはメモリ上限が無く数百バイトの Rego で数 GiB を確保できる。そのため webhook ではパースとコンパイルのみ行い、`permissions`・`app` の値は AST から定数として読む（`ast.JSON`）。`input` や他ルールの参照・関数呼び出し・内包表記・部分ルールは「定数でない」として warning にとどめる（ランタイムの評価が正）。
 
 - ポリシーファイルは `regocaps.MaxPolicyBytes`（64 KiB）まで。超過は check run の failure。`pkg/policystore/github` も同じ上限で拒否する
+- パースとコンパイルにも上限が要る（後述の「ポリシーの大きさの上限」）。構文エラーの報告は 1 ファイル 10 件まで
 - 検証の同時実行数は 4（超過分は待機）
 
 **設定**:
@@ -320,6 +323,23 @@ type PolicyStore interface {
 **`scope=<org>/<repo>` の場合**: `repositories` がポリシー内で定義されていたらエラー。必ず undefined にして、単一リポジトリ（scope のリポジトリ）のみに絞られる動作を使う。
 
 **`scope=<org>` + undefined の場合**: デフォルトは `<org>/.github` になる。これは仕様上の一貫性として受け入れているトレードオフ。org スコープで複数リポジトリにアクセスしたい場合は `repositories` を明示する。
+
+### ポリシーの大きさの上限
+
+OPA のパースとコンパイルは、ファイルの大きさに比例しない時間とメモリを使い、途中でキャンセルもできない（`rego.Eval` の context はコンパイルに効かない）。上限なしでは、252 バイトのファイル（内包表記を 16 段入れ子にしたもの）のコンパイルに約 10 秒、64 KiB のファイル 1 つのパースに最大 7 GiB かかる。そのため、PR チェックと `/token` の両方が `regocaps.ParseModule` を通してポリシーを読む。上限を超えたポリシーは、PR チェックでは error、`/token` では deny（fail-closed）になる。
+
+| 上限 | 値 | 理由 |
+|---|---|---|
+| ファイルサイズ | 64 KiB（`MaxPolicyBytes`） | — |
+| 1 行の長さ | 4,096 バイト（`MaxLineBytes`） | パーサはエラー 1 件ごとにその行の写しを持つので、メモリが行の長さの 2 乗で増える |
+| 文字 | UTF-8 のテキスト（NUL を含まない） | 同上（不正なバイト 1 つごとにエラーが 1 件出る） |
+| 式の入れ子 | パーサの再帰上限 1,000（配列で約 500 段、関数呼び出しで約 100 段） | OPA の既定（100,000）では、開き括弧だけのファイルで 100 MiB を超える |
+| 項と式の数 | 2,000（`MaxNodes`） | コンパイルの一部は rule body の大きさの 2 乗の時間がかかる |
+| 内包表記・`every` の入れ子 | 4 段（`MaxComprehensionDepth`） | 型チェックが 1 段ごとに約 2.6 倍になる |
+
+この上限内では、最悪の入力でもパースは約 6 ms、コンパイルは約 80 ms で終わる（実測）。上限の値を変えるときは、同じ計測をやり直すこと。OPA を更新したときも、パーサとコンパイラの挙動が変わりうる（`internal/regocaps/limits_test.go` が、既知の悪性入力が弾かれることを確かめる）。
+
+サーバーログには、パーサのエラーをそのまま出さない（`Error()` は全エラーの行を出力する）。`regocaps.ErrorSummary` で 1 件目と件数だけにする。
 
 ### ポリシー例
 

@@ -232,7 +232,20 @@ allow if {
 }
 ```
 
-Policy files are limited to 64 KiB.
+**Limits:**
+
+A policy that exceeds one of these is reported by the pull request check and never issues a token.
+
+| Limit | Value |
+|---|---|
+| File size | 64 KiB |
+| Line length | 4096 bytes |
+| Encoding | UTF-8 text |
+| Terms and expressions | 2000 |
+| Nesting of comprehensions and `every` | 4 levels |
+| Nesting of other expressions | about 100 levels of function calls, 500 of arrays |
+
+They are far above what a policy needs (the policies of this repository have fewer than 100 terms), and they exist because OPA can take minutes or gigabytes to parse and compile a small file.
 
 > **Note:** the pull request check (`POST /webhook`) never evaluates a policy. It reads `permissions` and `app` from the source, so it can only check them when they are written as constants (conditional rules are fine). A value built with references, function calls or comprehensions gets a warning instead and is checked only when a token is requested.
 

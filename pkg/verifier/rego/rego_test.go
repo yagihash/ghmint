@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/yagihash/ghmint/pkg/policystore"
 	"github.com/yagihash/ghmint/pkg/verifier"
@@ -281,5 +283,55 @@ func TestVerify_App(t *testing.T) {
 				t.Errorf("App = %q, want %q", res.App, tt.wantApp)
 			}
 		})
+	}
+}
+
+// The evaluation timeout does not cover compilation, which cannot be
+// cancelled. Without the limits of internal/regocaps the first policy below
+// takes about ten seconds to compile and is then evaluated successfully.
+func TestVerify_PolicyOverLimits(t *testing.T) {
+	tests := map[string]string{
+		"comprehensions nested 16 deep":   "x := " + strings.Repeat("[y | y := ", 16) + "1" + strings.Repeat("]", 16),
+		"rule body with 1500 expressions": "x if {" + strings.Repeat("\n\tinput.a == 1", 1500) + "\n}",
+		"a line of 5000 bytes":            "x := \"" + strings.Repeat("a", 5000) + "\"",
+		"arrays nested 5000 deep":         "x := " + strings.Repeat("[\n", 5000) + "1" + strings.Repeat("]\n", 5000),
+	}
+	for name, extra := range tests {
+		t.Run(name, func(t *testing.T) {
+			v := rego.New(&staticPolicyStore{content: policy(basePolicy + "\n" + extra + "\n")})
+			start := time.Now()
+			_, err := v.Verify(context.Background(), claims(issuer), "org/repo", "policy")
+			if d := time.Since(start); d > time.Second {
+				t.Errorf("Verify took %s; the limits should reject this before compiling", d)
+			}
+			assertDenialError(t, err)
+		})
+	}
+}
+
+// The reason goes to the server log. A file with thousands of syntax errors
+// must not turn into megabytes of log.
+func TestVerify_SyntaxErrorReasonIsBounded(t *testing.T) {
+	var b strings.Builder
+	b.WriteString("x := ")
+	for i := range 5000 {
+		if i%100 == 99 {
+			b.WriteString("\n")
+		}
+		b.WriteString(`"a" `)
+	}
+	b.WriteString("\n")
+
+	v := rego.New(&staticPolicyStore{content: policy(b.String())})
+	_, err := v.Verify(context.Background(), claims(issuer), "org/repo", "policy")
+	denial, ok := errors.AsType[*verifier.DenialError](err)
+	if !ok {
+		t.Fatalf("expected *verifier.DenialError, got %T: %v", err, err)
+	}
+	if len(denial.Reason) > 1024 {
+		t.Errorf("reason is %d bytes", len(denial.Reason))
+	}
+	if !strings.Contains(denial.Reason, "policy.rego:") {
+		t.Errorf("reason should say where the first error is: %s", denial.Reason)
 	}
 }
