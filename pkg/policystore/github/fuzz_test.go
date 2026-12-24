@@ -3,6 +3,8 @@ package github
 import (
 	"strings"
 	"testing"
+
+	"github.com/yagihash/ghmint/internal/regocaps"
 )
 
 // FuzzValidators exercises the scope/policy regexes and the ".." guard.
@@ -40,7 +42,7 @@ func FuzzValidators(f *testing.F) {
 		}()
 
 		scopeOK := isValidScope(scope)
-		policyOK := validPolicy.MatchString(policy)
+		policyOK := regocaps.ValidPolicyName(policy)
 
 		if scopeOK {
 			// A scope that passes validation must not contain any of these

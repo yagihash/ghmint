@@ -71,6 +71,8 @@ Policies live alongside the code they protect — each repository (or organizati
      --set-env-vars "STS_KMS_KEY_VERSION=1"
    ```
 
+   If you enable the webhook, consider adding `--no-cpu-throttling`. ghmint validates a pull request while GitHub's delivery is open, for up to 8 seconds; a validation that takes longer goes on after the response, and Cloud Run gives an instance almost no CPU between requests by default.
+
 4. **Call the STS from GitHub Actions:**
 
    The easiest way is to use [yagihash/ghmint-action](https://github.com/yagihash/ghmint-action):
@@ -248,6 +250,8 @@ A policy that exceeds one of these is reported by the pull request check and nev
 They are far above what a policy needs (the policies of this repository have fewer than 100 terms), and they exist because OPA can take minutes or gigabytes to parse and compile a small file.
 
 > **Note:** the pull request check (`POST /webhook`) never evaluates a policy. It reads `permissions` and `app` from the source, so it can only check them when they are written as constants (conditional rules are fine). A value built with references, function calls or comprehensions gets a warning instead and is checked only when a token is requested.
+>
+> It validates at most 20 policy files per pull request (more than that fails the check) and shows at most 50 findings. While fewer than 500 requests are left of the installation's GitHub API rate limit, it does not run, so that pull requests cannot use up what `/token` needs.
 
 `input` contains all OIDC token claims (`sub`, `iss`, `repository`, `ref`, `workflow`, etc.).
 

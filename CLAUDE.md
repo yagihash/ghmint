@@ -36,7 +36,7 @@ OIDC ID Token の検証（署名・`aud`・`exp`・`iat`）はフレームワー
 | `pkg/policystore` | `PolicyStore` インターフェース定義のみ |
 | `pkg/policystore/github` | GitHub リポジトリから Rego ファイルを取得する `PolicyStore` 実装。`pkg/installation.Client` を使って認証する |
 | `pkg/installation` | GitHub App 認証クライアント。JWT 署名・installation ID・installation token 取得（キャッシュ付き）を提供。`TokenForOwner(ctx, owner) (string, error)` に加え、`IssueToken(ctx, owner, permissions, repositories) (IssueResult, error)` でユーザー向け Installation Access Token を発行する |
-| `internal/regocaps` | ポリシーに許可する built-in（`SafeCapabilities`）と、ポリシーファイルの上限（`ParseModule`）。PR チェックとランタイムの両方が使う |
+| `internal/regocaps` | ポリシーに許可する built-in（`SafeCapabilities`）、ポリシーファイルの上限（`ParseModule`）、ポリシー名とファイルパスの対応（`PolicyPath` / `PolicyName`）。PR チェックとランタイムの両方が使う |
 | `internal/webhook` | GitHub `pull_request` webhook を受信し、`.github/ghmint/*.rego` の静的バリデーションを行い、GitHub Checks API で結果を報告する |
 | `pkg/app` | サービス全体を束ねる `App` 型。OIDC 検証・Token 発行・HTTP サーバーを内部で構築する。HTTP ハンドラは unexported |
 | `tools/gen-permissions` | GitHub REST API OpenAPI spec（`components/schemas/app-permissions`）から `internal/webhook/permissions_gen.go` を生成する |
@@ -217,9 +217,23 @@ OIDC 検証〜ポリシー評価〜トークン発行の共通処理は `pkg/app
 
 ### POST /webhook
 
-`X-Hub-Signature-256` で HMAC-SHA256 署名を検証し、`pull_request` の `opened`/`synchronize`/`reopened` アクションのみ処理する。202 Accepted を即座に返し、バリデーションは goroutine で非同期実行する。
+`X-Hub-Signature-256` で HMAC-SHA256 署名を検証し、`pull_request` の `opened`/`synchronize`/`reopened` アクションのみ処理する。バリデーションは goroutine で実行し、終わるか 8 秒たつまで待ってから 202 Accepted を返す（GitHub は 10 秒で配信を失敗とみなす）。応答を保留するのは、リクエストの処理中でないインスタンスの CPU を Cloud Run が絞るため。8 秒を超えた分は応答のあとも続く。
 
-`.github/ghmint/*.rego` に変更がない PR は check run を作成しない。
+`.github/ghmint/` の `.rego` に変更がない PR は check run を作成しない。ポリシーとして検証するのは、`/token` で指定できる `.github/ghmint/<name>.rego` だけ（名前の規則は `regocaps.PolicyName` で policystore と共通）。サブディレクトリの中や `a.b.rego` のような名前のファイルは、取得せずに「ポリシーとして読み込めない」という warning にする。
+
+作成した check run は必ず完了させる。エラー・panic なら `failure`、期限切れなら `timed_out`、シャットダウンなら `cancelled` で閉じ、再実行の方法を summary に書く（`abandonCheckRun`。元の context は終わっているので、独立した 3 秒の context で閉じる）。check run の作成より前の失敗（ファイル一覧の取得など）はログにだけ出る。
+
+**1 回の配信で使う量の上限**: PR を出せる人なら誰でもこの処理を動かせ、GitHub API の呼び出しは `/token` のポリシー取得と同じレート制限（installation 単位で毎時 5,000 回から）を消費する。そのため次の上限を設ける。
+
+| 対象 | 上限 | 超えたとき |
+|---|---|---|
+| リクエストボディ（署名検証の前に読む量） | 1 MiB | 413 |
+| 実行中 + 待機中の検証 | 32 件（同時実行は 4） | 503。検証しない |
+| 検証 1 件の時間 | 2 分 | check run を `timed_out` で閉じる |
+| PR のファイル一覧 | 5 ページ（500 ファイル）・合計 8 MiB | 一覧の代わりに、head commit の `.github/ghmint/` にある全ポリシーを検証する |
+| 検証するポリシーファイル | 20 | check run は `failure`。残りの件数を summary に書く |
+| annotation | 50（PATCH 1 回分）、1 件 1,000 バイト | error を優先して残し、総数を summary に書く |
+| レート制限の残り | 500 を下回ったら検証しない | ログに出す。残りは `/token` 用に取っておく |
 
 **バリデーション内容**:
 1. Rego 構文チェック（`regocaps.ParseModule`）
@@ -239,7 +253,6 @@ Check Run 名: `ghmint / policy validation`
 
 - ポリシーファイルは `regocaps.MaxPolicyBytes`（64 KiB）まで。超過は check run の failure。`pkg/policystore/github` も同じ上限で拒否する
 - パースとコンパイルにも上限が要る（後述の「ポリシーの大きさの上限」）。構文エラーの報告は 1 ファイル 10 件まで
-- 検証の同時実行数は 4（超過分は待機）
 
 **設定**:
 - `STS_WEBHOOK_SECRET` 環境変数が未設定の場合、`/webhook` ルートは登録されない

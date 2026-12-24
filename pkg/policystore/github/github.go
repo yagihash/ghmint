@@ -27,7 +27,6 @@ const (
 // errPolicyNotFound marks a 404 from the Contents API so Fetch can remember it.
 var errPolicyNotFound = errors.New("policy file not found")
 
-var validPolicy = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
 var validScope = regexp.MustCompile(`^[a-zA-Z0-9_.-]+(/[a-zA-Z0-9_.-]+)?$`)
 
 // isValidScope reports whether scope is safe to place in a GitHub API URL
@@ -85,7 +84,7 @@ func (r *RepoPolicyStore) Fetch(ctx context.Context, scope, policy string) ([]by
 	if !isValidScope(scope) {
 		return nil, fmt.Errorf("invalid scope %q: must match [a-zA-Z0-9_.-]+(/[a-zA-Z0-9_.-]+)?, must not contain \"..\", and no segment may be \".\"", scope)
 	}
-	if !validPolicy.MatchString(policy) {
+	if !regocaps.ValidPolicyName(policy) {
 		return nil, fmt.Errorf("invalid policy name %q: must match [a-zA-Z0-9_-]+", policy)
 	}
 
@@ -97,7 +96,7 @@ func (r *RepoPolicyStore) Fetch(ctx context.Context, scope, policy string) ([]by
 		repo = scope + "/.github"
 	}
 
-	path := fmt.Sprintf(".github/ghmint/%s.rego", policy)
+	path := regocaps.PolicyPath(policy)
 	// GitHub owner and repository names are case-insensitive, so normalize
 	// them to keep one cache entry per repository.
 	cacheKey := strings.ToLower(repo) + ":" + path
