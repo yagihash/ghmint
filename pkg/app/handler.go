@@ -32,15 +32,17 @@ func (s *server) handleToken(w http.ResponseWriter, r *http.Request) {
 
 // handleTokenLegacy is the original JSON API (Bearer OIDC token in Authorization header).
 func (s *server) handleTokenLegacy(w http.ResponseWriter, r *http.Request) {
-	if r.Header.Get("Content-Type") != "application/json" {
+	if mt, _, err := mime.ParseMediaType(r.Header.Get("Content-Type")); err != nil || mt != "application/json" {
 		writeError(w, http.StatusUnsupportedMediaType, "Content-Type must be application/json", "UNSUPPORTED_MEDIA_TYPE")
 		return
 	}
 
 	r.Body = http.MaxBytesReader(w, r.Body, s.maxRequestBodyBytes)
 
-	rawToken, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-	if !ok || rawToken == "" {
+	// The scheme is case-insensitive (RFC 9110 §11.1).
+	scheme, rawToken, _ := strings.Cut(r.Header.Get("Authorization"), " ")
+	rawToken = strings.TrimSpace(rawToken)
+	if !strings.EqualFold(scheme, "Bearer") || rawToken == "" {
 		writeError(w, http.StatusBadRequest, "missing or invalid Authorization header", "BAD_REQUEST")
 		return
 	}

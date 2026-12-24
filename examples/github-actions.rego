@@ -14,7 +14,9 @@ issuer := "https://token.actions.githubusercontent.com"
 permissions := {"contents": "read"}
 
 allow if {
-    input.repository == "myorg/myrepo"
+    # The ID of myorg/myrepo: gh api repos/myorg/myrepo --jq .id
+    # Unlike the name, it cannot be taken over by another repository.
+    input.repository_id == "123456789"
     input.ref == "refs/heads/main"
     input.event_name == "push"
 }

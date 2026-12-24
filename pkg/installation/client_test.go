@@ -97,6 +97,9 @@ func TestIssueToken_Success(t *testing.T) {
 	if !result.ExpiresAt.Equal(expiresAt) {
 		t.Errorf("expected expires_at=%v, got %v", expiresAt, result.ExpiresAt)
 	}
+	if result.Repositories == nil {
+		t.Error("expected an empty list of repositories, got nil")
+	}
 }
 
 func TestIssueToken_InstallationNotFound(t *testing.T) {
@@ -107,7 +110,7 @@ func TestIssueToken_InstallationNotFound(t *testing.T) {
 	defer srv.Close()
 
 	c := newTestClient(t, srv)
-	if _, err := c.IssueToken(context.Background(), "myorg", nil, nil); err == nil {
+	if _, err := c.IssueToken(context.Background(), "myorg", map[string]string{"contents": "read"}, nil); err == nil {
 		t.Fatal("expected error for 404 installation")
 	}
 }
@@ -125,7 +128,7 @@ func TestIssueToken_TokenCreationFailed(t *testing.T) {
 	defer srv.Close()
 
 	c := newTestClient(t, srv)
-	if _, err := c.IssueToken(context.Background(), "myorg", nil, nil); err == nil {
+	if _, err := c.IssueToken(context.Background(), "myorg", map[string]string{"contents": "read"}, nil); err == nil {
 		t.Fatal("expected error for 403 token creation")
 	}
 }
@@ -146,7 +149,7 @@ func TestIssueToken_EmptyToken(t *testing.T) {
 	defer srv.Close()
 
 	c := newTestClient(t, srv)
-	if _, err := c.IssueToken(context.Background(), "myorg", nil, nil); err == nil {
+	if _, err := c.IssueToken(context.Background(), "myorg", map[string]string{"contents": "read"}, nil); err == nil {
 		t.Fatal("expected error for empty token in response")
 	}
 }
@@ -163,7 +166,7 @@ func TestIssueToken_ContextCancelled(t *testing.T) {
 	c := newTestClient(t, srv)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, err := c.IssueToken(ctx, "myorg", nil, nil); err == nil {
+	if _, err := c.IssueToken(ctx, "myorg", map[string]string{"contents": "read"}, nil); err == nil {
 		t.Fatal("expected error for cancelled context")
 	}
 }
@@ -190,7 +193,7 @@ func TestIssueToken_RepoNamesStripped(t *testing.T) {
 	defer srv.Close()
 
 	c := newTestClient(t, srv)
-	result, err := c.IssueToken(context.Background(), "myorg", nil, []string{"myorg/repo-a", "myorg/repo-b"})
+	result, err := c.IssueToken(context.Background(), "myorg", map[string]string{"contents": "read"}, []string{"myorg/repo-a", "myorg/repo-b"})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -213,7 +216,7 @@ func TestIssueToken_MalformedRepository(t *testing.T) {
 	defer srv.Close()
 
 	c := newTestClient(t, srv)
-	_, err := c.IssueToken(context.Background(), "myorg", nil, []string{"repo-without-slash"})
+	_, err := c.IssueToken(context.Background(), "myorg", map[string]string{"contents": "read"}, []string{"repo-without-slash"})
 	if err == nil {
 		t.Fatal("expected error for repository without owner/repo format")
 	}
@@ -227,7 +230,7 @@ func TestIssueToken_MalformedRepositoryEmptyName(t *testing.T) {
 	defer srv.Close()
 
 	c := newTestClient(t, srv)
-	_, err := c.IssueToken(context.Background(), "myorg", nil, []string{"myorg/"})
+	_, err := c.IssueToken(context.Background(), "myorg", map[string]string{"contents": "read"}, []string{"myorg/"})
 	if err == nil {
 		t.Fatal("expected error for repository with empty name")
 	}
@@ -241,7 +244,7 @@ func TestIssueToken_RepositoryOwnerMismatch(t *testing.T) {
 	defer srv.Close()
 
 	c := newTestClient(t, srv)
-	_, err := c.IssueToken(context.Background(), "myorg", nil, []string{"otherorg/repo"})
+	_, err := c.IssueToken(context.Background(), "myorg", map[string]string{"contents": "read"}, []string{"otherorg/repo"})
 	if err == nil {
 		t.Fatal("expected error for repository owner not matching token owner")
 	}
@@ -256,7 +259,7 @@ func TestIssueToken_RepositoryOwnerCaseInsensitive(t *testing.T) {
 	defer srv.Close()
 
 	c := newTestClient(t, srv)
-	if _, err := c.IssueToken(context.Background(), "myorg", nil, []string{"MyOrg/repo"}); err != nil {
+	if _, err := c.IssueToken(context.Background(), "myorg", map[string]string{"contents": "read"}, []string{"MyOrg/repo"}); err != nil {
 		t.Fatalf("expected owner comparison to be case-insensitive, got error: %v", err)
 	}
 }
@@ -280,10 +283,10 @@ func TestSignJWT_ReusedAcrossCalls(t *testing.T) {
 
 	// Two different owners, each cold on installID/token cache, should
 	// still share a single signed App JWT.
-	if _, err := c.IssueToken(context.Background(), "org-a", nil, nil); err != nil {
+	if _, err := c.IssueToken(context.Background(), "org-a", map[string]string{"contents": "read"}, nil); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if _, err := c.IssueToken(context.Background(), "org-b", nil, nil); err != nil {
+	if _, err := c.IssueToken(context.Background(), "org-b", map[string]string{"contents": "read"}, nil); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if cs.count != 1 {
@@ -534,5 +537,177 @@ func TestIssueToken_NotFoundDropsCachedOwner(t *testing.T) {
 	}
 	if _, ok := c.cache.getInstallID("myorg"); ok {
 		t.Error("expected the cached installation ID to be dropped")
+	}
+}
+
+// installServer answers for an App whose installation ID is id, or that is
+// not installed when id is 0. Tokens can only be made for the current ID.
+func installServer(t *testing.T, id *atomic.Int64, lookups, tokens *atomic.Int32) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cur := id.Load()
+		if r.Method == http.MethodGet {
+			lookups.Add(1)
+			if cur == 0 {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			json.NewEncoder(w).Encode(map[string]any{"id": cur})
+			return
+		}
+		n := tokens.Add(1)
+		if cur == 0 || r.URL.Path != fmt.Sprintf("/app/installations/%d/access_tokens", cur) {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.WriteHeader(http.StatusCreated)
+		json.NewEncoder(w).Encode(map[string]any{"token": fmt.Sprintf("tok-%d-%d", cur, n)})
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// Reinstalling the App gives it a new installation ID. A cached ID that
+// GitHub no longer knows must not be used until it expires.
+func TestTokenForOwner_Reinstalled(t *testing.T) {
+	var id atomic.Int64
+	var lookups, tokens atomic.Int32
+	c := newTestClient(t, installServer(t, &id, &lookups, &tokens))
+	ctx := context.Background()
+
+	id.Store(100)
+	old, err := c.TokenForOwner(ctx, "org")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id.Store(200)
+
+	// The token is gone but the ID is still cached.
+	c.cache.mu.Lock()
+	delete(c.cache.installToks, "org")
+	c.cache.mu.Unlock()
+	got, err := c.TokenForOwner(ctx, "Org")
+	if err != nil {
+		t.Fatalf("after the reinstall: %v", err)
+	}
+	if got == old || !strings.HasPrefix(got, "tok-200-") {
+		t.Errorf("token = %q, want one of installation 200", got)
+	}
+	if lookups.Load() != 2 {
+		t.Errorf("made %d lookups, want 2", lookups.Load())
+	}
+}
+
+func TestTokenForOwner_Uninstalled(t *testing.T) {
+	var id atomic.Int64
+	var lookups, tokens atomic.Int32
+	c := newTestClient(t, installServer(t, &id, &lookups, &tokens))
+	ctx := context.Background()
+
+	id.Store(100)
+	tok, err := c.TokenForOwner(ctx, "org")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id.Store(0)
+	c.cache.mu.Lock()
+	delete(c.cache.installToks, "org")
+	c.cache.mu.Unlock()
+	for range 3 {
+		if _, err := c.TokenForOwner(ctx, "org"); !IsNotFound(err) {
+			t.Fatalf("err = %v, want not found", err)
+		}
+	}
+	// One attempt with the cached ID, one lookup; then the 404 is remembered.
+	if lookups.Load() != 2 || tokens.Load() != 2 {
+		t.Errorf("made %d lookups and %d token requests, want 2 and 2", lookups.Load(), tokens.Load())
+	}
+	c.InvalidateToken("org", tok) // nothing cached: must not panic
+}
+
+// A 404 for an ID that was just looked up is an answer, not a stale cache.
+func TestTokenForOwner_FreshIDIsNotRetried(t *testing.T) {
+	var tokens atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			json.NewEncoder(w).Encode(map[string]any{"id": 1})
+			return
+		}
+		tokens.Add(1)
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+	if _, err := newTestClient(t, srv).TokenForOwner(context.Background(), "org"); err == nil {
+		t.Fatal("expected an error")
+	}
+	if tokens.Load() != 1 {
+		t.Errorf("made %d token requests, want 1", tokens.Load())
+	}
+}
+
+func TestInvalidateToken(t *testing.T) {
+	var id atomic.Int64
+	var lookups, tokens atomic.Int32
+	c := newTestClient(t, installServer(t, &id, &lookups, &tokens))
+	ctx := context.Background()
+
+	id.Store(100)
+	old, err := c.TokenForOwner(ctx, "org")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id.Store(200)
+	c.InvalidateToken("ORG", old)
+	fresh, err := c.TokenForOwner(ctx, "org")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(fresh, "tok-200-") {
+		t.Errorf("token = %q, want one of installation 200", fresh)
+	}
+
+	// A slower request reports the old token after the new one was cached.
+	c.InvalidateToken("org", old)
+	if got, _ := c.TokenForOwner(ctx, "org"); got != fresh {
+		t.Errorf("token = %q, want the cached %q", got, fresh)
+	}
+}
+
+// Once GitHub says the App's rate limit is used up, lookups wait for the
+// reset instead of asking again on every request.
+func TestInstallationLookup_RateLimited(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Retry-After", "60")
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer srv.Close()
+	c := newTestClient(t, srv)
+	for i := range 3 {
+		owner := fmt.Sprintf("org%d", i)
+		if _, err := c.TokenForOwner(context.Background(), owner); err == nil || IsNotFound(err) {
+			t.Errorf("TokenForOwner: err = %v", err)
+		}
+		if _, err := c.IssueToken(context.Background(), owner, map[string]string{"contents": "read"}, nil); err == nil || IsNotFound(err) {
+			t.Errorf("IssueToken: err = %v", err)
+		}
+	}
+	if n := calls.Load(); n != 1 {
+		t.Errorf("made %d lookups, want 1", n)
+	}
+}
+
+// GitHub takes a request without permissions as a request for all of them.
+func TestIssueToken_EmptyPermissions(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Error("github was called")
+	}))
+	defer srv.Close()
+	c := newTestClient(t, srv)
+	for _, permissions := range []map[string]string{nil, {}} {
+		if _, err := c.IssueToken(context.Background(), "org", permissions, nil); err == nil {
+			t.Error("expected an error")
+		}
 	}
 }

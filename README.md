@@ -71,6 +71,8 @@ Policies live alongside the code they protect — each repository (or organizati
      --set-env-vars "STS_KMS_KEY_VERSION=1"
    ```
 
+   If you enable the webhook, consider adding `--no-cpu-throttling`. ghmint validates a pull request while GitHub's delivery is open, for up to 8 seconds; a validation that takes longer goes on after the response, and Cloud Run gives an instance almost no CPU between requests by default.
+
 4. **Call the STS from GitHub Actions:**
 
    The easiest way is to use [yagihash/ghmint-action](https://github.com/yagihash/ghmint-action):
@@ -127,7 +129,7 @@ Policies live alongside the code they protect — each repository (or organizati
 
 ## Configuration
 
-All environment variables use the `STS_` prefix.
+All environment variables use the `STS_` prefix. Unprefixed names are not read, except for `PORT`, which Cloud Run sets and which is used when `STS_PORT` is not.
 
 | Variable | Required | Default | Description |
 |---|---|---|---|
@@ -198,8 +200,13 @@ package ghmint
 | Definition | Behaviour |
 |---|---|
 | Omitted (`undefined`) | The repository inferred from `scope` (for `org/repo`) or `org/.github` (for `org`) |
-| `[]` (empty array) | All repositories the App has access to |
+| `[]`, written as a single unconditional `repositories := []` | All repositories the App has access to |
+| An empty list from a condition, a `default` or a computation | No token is issued |
 | `["org/a", "org/b"]` | Exactly the listed repositories |
+
+**`permissions`:**
+
+> **Note:** ghmint does not restrict which permissions a policy may ask for. That includes the App's organization permissions (`members`, `organization_administration` and so on), which are not limited to the repositories of the token: if the App has them, whoever can merge a policy into **any** repository the App is installed on can issue a token with them. Grant the App only what every policy author may use, and put organization permissions in a separate App that is installed only where needed.
 
 **`app`:**
 
@@ -227,14 +234,35 @@ issuer := "https://token.actions.githubusercontent.com"
 permissions := {"contents": "read"}
 
 allow if {
-    input.repository == "myorg/myrepo"
+    input.repository_id == "123456789" # myorg/myrepo
     input.ref == "refs/heads/main"
 }
 ```
 
-Policy files are limited to 64 KiB.
+Match repositories and owners by ID (`repository_id`, `repository_owner_id`), not by name: a name can be taken over by someone else after a rename or a deletion, an ID cannot. The IDs are strings in the token. To look them up:
+
+```sh
+gh api repos/myorg/myrepo --jq '.id, .owner.id'
+```
+
+**Limits:**
+
+A policy that exceeds one of these is reported by the pull request check and never issues a token.
+
+| Limit | Value |
+|---|---|
+| File size | 64 KiB |
+| Line length | 4096 bytes |
+| Encoding | UTF-8 text |
+| Terms and expressions | 2000 |
+| Nesting of comprehensions and `every` | 4 levels |
+| Nesting of other expressions | about 100 levels of function calls, 500 of arrays |
+
+They are far above what a policy needs (the policies of this repository have fewer than 100 terms), and they exist because OPA can take minutes or gigabytes to parse and compile a small file.
 
 > **Note:** the pull request check (`POST /webhook`) never evaluates a policy. It reads `permissions` and `app` from the source, so it can only check them when they are written as constants (conditional rules are fine). A value built with references, function calls or comprehensions gets a warning instead and is checked only when a token is requested.
+>
+> It validates at most 20 policy files per pull request (more than that fails the check) and shows at most 50 findings. While fewer than 500 requests are left of the installation's GitHub API rate limit, it does not run, so that pull requests cannot use up what `/token` needs.
 
 `input` contains all OIDC token claims (`sub`, `iss`, `repository`, `ref`, `workflow`, etc.).
 
@@ -251,10 +279,11 @@ import (
 installClient := installation.New(appID, mySigner)
 
 a, err := app.New(app.Config{
-    Audience:     "my-sts.example.com",
-    Installation: installClient,
-    Logger:       myLogger,
-    Verifier:     myVerifier, // implements pkg/verifier.Verifier
+    Audience:       "my-sts.example.com",
+    AllowedIssuers: []string{"https://token.actions.githubusercontent.com"},
+    Installation:   installClient,
+    Logger:         myLogger,
+    Verifier:       myVerifier, // implements pkg/verifier.Verifier
 })
 if err != nil {
     log.Fatal(err)

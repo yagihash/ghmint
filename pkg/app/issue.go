@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"net/http"
 
 	"github.com/yagihash/ghmint/pkg/installation"
 	"github.com/yagihash/ghmint/pkg/verifier"
@@ -49,6 +50,13 @@ func (s *server) issue(ctx context.Context, rawToken, org, scope, policy string)
 		return installation.IssueResult{}, &issueError{issuePolicyFailed}
 	}
 
+	// GitHub takes a request without permissions as a request for all the App
+	// has. The bundled Verifier never returns none; a custom one might.
+	if len(res.Permissions) == 0 {
+		s.logger.WarnContext(ctx, "policy denied token issuance", "scope", scope, "policy", policy, "reason", "verifier returned no permissions")
+		return installation.IssueResult{}, &issueError{issueDenied}
+	}
+
 	// An unregistered App is a policy-side failure, so it is reported like any
 	// other denial (fail-closed) and the name is only disclosed in the log.
 	// A custom Verifier may leave App empty, which means "default".
@@ -63,7 +71,11 @@ func (s *server) issue(ctx context.Context, rawToken, org, scope, policy string)
 
 	result, err := issuer.IssueToken(ctx, org, res.Permissions, res.Repositories)
 	if err != nil {
-		s.logger.ErrorContext(ctx, "failed to issue github app token", "app", res.App, "error", err)
+		if causedByPolicy(err) {
+			s.logger.WarnContext(ctx, "policy denied token issuance", "scope", scope, "policy", policy, "app", res.App, "reason", fmt.Sprintf("github rejected the token request: %v", err))
+			return installation.IssueResult{}, &issueError{issueDenied}
+		}
+		s.logger.ErrorContext(ctx, "failed to issue github app token", "scope", scope, "policy", policy, "app", res.App, "error", err)
 		return installation.IssueResult{}, &issueError{issueFailed}
 	}
 
@@ -73,10 +85,20 @@ func (s *server) issue(ctx context.Context, rawToken, org, scope, policy string)
 		"successfully issued token",
 		"subject", claims.Raw["sub"],
 		"issuer", claims.Raw["iss"],
+		"scope", scope,
+		"policy", policy,
 		"app", res.App,
 		"hashed_token", base64.StdEncoding.EncodeToString(h[:]),
 		"permissions", result.Permissions,
 		"repositories", result.Repositories,
 	)
 	return result, nil
+}
+
+// causedByPolicy reports whether GitHub refused to issue a token because of
+// what the policy asks for: an App that is not installed on the owner (404),
+// or a permission or repository the App does not have (422).
+func causedByPolicy(err error) bool {
+	apiErr, ok := errors.AsType[*installation.APIError](err)
+	return ok && (apiErr.StatusCode == http.StatusNotFound || apiErr.StatusCode == http.StatusUnprocessableEntity)
 }

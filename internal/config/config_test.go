@@ -24,7 +24,7 @@ func TestKMSKeyName(t *testing.T) {
 	c := &Config{
 		KMSProjectID:  "my-project",
 		KMSLocation:   "global",
-		KMSKeyRingID:  "my-keyring",
+		KMSKeyringID:  "my-keyring",
 		KMSKeyID:      "my-key",
 		KMSKeyVersion: "1",
 	}
@@ -224,4 +224,66 @@ func TestLoad_Apps(t *testing.T) {
 			t.Error("expected error: STS_APP_LEAKY_* are unset")
 		}
 	})
+}
+
+func TestLoad_UnprefixedVariables(t *testing.T) {
+	vars := map[string]string{
+		"AUDIENCE":        "sts.example.com",
+		"APP_ID":          "123456",
+		"KMS_PROJECT_ID":  "my-project",
+		"KMS_LOCATION":    "global",
+		"KMS_KEYRING_ID":  "my-keyring",
+		"KMS_KEY_ID":      "my-key",
+		"KMS_KEY_VERSION": "1",
+	}
+	unsetenv(t, "STS_APPS")
+	for name, v := range vars {
+		t.Setenv("STS_"+name, v)
+	}
+	for _, name := range []string{"PORT", "DEBUG", "ALLOWED_ISSUERS", "WEBHOOK_SECRET"} {
+		unsetenv(t, "STS_"+name)
+	}
+
+	// None of these may leak in, apart from PORT.
+	t.Setenv("DEBUG", "true")
+	t.Setenv("ALLOWED_ISSUERS", "https://evil.example")
+	t.Setenv("WEBHOOK_SECRET", "other")
+	t.Setenv("PORT", "9000")
+	c, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Debug || c.WebhookSecret != "" || len(c.AllowedIssuers) != 1 || c.AllowedIssuers[0] != "https://token.actions.githubusercontent.com" {
+		t.Errorf("an unprefixed variable was used: %+v", c)
+	}
+	if c.Port != 9000 {
+		t.Errorf("Port = %d, want 9000 from PORT", c.Port)
+	}
+
+	for name, v := range vars {
+		t.Run(name, func(t *testing.T) {
+			unsetenv(t, "STS_"+name)
+			t.Setenv(name, v)
+			if _, err := Load(); err == nil {
+				t.Errorf("%s was used in place of STS_%s", name, name)
+			}
+		})
+	}
+}
+
+func TestLoad_OptionalVariables(t *testing.T) {
+	for name, v := range map[string]string{
+		"AUDIENCE": "sts.example.com", "APP_ID": "1", "KMS_PROJECT_ID": "p", "KMS_LOCATION": "l",
+		"KMS_KEYRING_ID": "r", "KMS_KEY_ID": "k", "KMS_KEY_VERSION": "1",
+		"PORT": "9001", "DEBUG": "true", "ALLOWED_ISSUERS": "https://a.example,https://b.example", "WEBHOOK_SECRET": "s",
+	} {
+		t.Setenv("STS_"+name, v)
+	}
+	c, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Port != 9001 || !c.Debug || len(c.AllowedIssuers) != 2 || c.WebhookSecret != "s" || c.KMSKeyringID != "r" {
+		t.Errorf("unexpected config: %+v", c)
+	}
 }

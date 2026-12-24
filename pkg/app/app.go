@@ -14,16 +14,24 @@ import (
 )
 
 // Config holds the configuration for App.
-// Audience, Installation, Logger, and Verifier are required.
+// Audience, AllowedIssuers, Installation, Logger, and Verifier are required.
 // Installation is the "default" GitHub App (verifier.DefaultApp). Apps registers
 // additional named Apps that policies can select with the "app" rule; the name
 // "default" is reserved.
 // Timeout fields use built-in defaults when zero.
-// AllowedIssuers is optional: when non-empty, only tokens from listed OIDC issuers are accepted.
+// AllowedIssuers lists the OIDC issuers whose tokens are accepted.
+//
+// AllowAnyIssuer accepts tokens of every issuer in place of a list. The issuer
+// is fetched from before a token is verified, so anyone who can reach /token
+// can then make the service send https requests to a host of their choice
+// (SSRF). Set it only when something in front of the service restricts who
+// can call it.
+//
 // WebhookHandler is optional: when non-nil, POST /webhook is registered with this handler.
 type Config struct {
 	Audience       string
 	AllowedIssuers []string
+	AllowAnyIssuer bool
 	Installation   *installation.Client
 	Apps           map[string]*installation.Client
 	Logger         logger.Logger
@@ -42,6 +50,12 @@ func (c Config) Validate() error {
 	var errs []error
 	if c.Audience == "" {
 		errs = append(errs, errors.New("Audience is required"))
+	}
+	if len(c.AllowedIssuers) == 0 && !c.AllowAnyIssuer {
+		errs = append(errs, errors.New("AllowedIssuers is required (or set AllowAnyIssuer)"))
+	}
+	if len(c.AllowedIssuers) > 0 && c.AllowAnyIssuer {
+		errs = append(errs, errors.New("AllowedIssuers and AllowAnyIssuer are mutually exclusive"))
 	}
 	if c.Installation == nil {
 		errs = append(errs, errors.New("Installation is required"))

@@ -25,7 +25,12 @@ const DefaultApp = "default"
 
 // Result is the outcome of a successful policy evaluation.
 type Result struct {
-	Permissions  map[string]string
+	// Permissions of the token to issue. No token is issued when it is empty:
+	// GitHub would read that as every permission the App has.
+	Permissions map[string]string
+	// Repositories the token can access, as "owner/name". Empty means every
+	// repository the App can access, so return a DenialError instead when no
+	// repository matched.
 	Repositories []string
 	// App is the name of the GitHub App the token must be issued from.
 	// It is DefaultApp when the policy omits the "app" rule. Whether the name

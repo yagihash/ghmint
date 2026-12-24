@@ -5,6 +5,9 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/yagihash/ghmint/internal/regocaps"
 )
 
 // testApps are the registered App names used by the validator tests.
@@ -22,7 +25,7 @@ allow if {
 }`
 
 	t.Run("valid policy", func(t *testing.T) {
-		result := validateRegoFile("policy.rego", []byte(validPolicy), true, testApps)
+		result := validateRegoFile("policy.rego", []byte(validPolicy), true, testApps, "org")
 		if len(result.Errors) != 0 {
 			t.Errorf("expected no errors, got %v", result.Errors)
 		}
@@ -30,7 +33,7 @@ allow if {
 
 	t.Run("disallowed builtin is reported with its name", func(t *testing.T) {
 		bad := validPolicy + "\n\nextra if http.send({\"method\": \"GET\", \"url\": \"https://example.com\"})\n"
-		result := validateRegoFile("policy.rego", []byte(bad), false, testApps)
+		result := validateRegoFile("policy.rego", []byte(bad), false, testApps, "org")
 		if !containsError(result, `built-in function "http.send" is not allowed`) {
 			t.Errorf("expected disallowed builtin error, got %v", result.Errors)
 		}
@@ -41,7 +44,7 @@ allow if {
 
 	t.Run("in operator is allowed", func(t *testing.T) {
 		ok := validPolicy + "\n\nextra if input.ref in {\"refs/heads/main\"}\n"
-		result := validateRegoFile("policy.rego", []byte(ok), false, testApps)
+		result := validateRegoFile("policy.rego", []byte(ok), false, testApps, "org")
 		if len(result.Errors) != 0 {
 			t.Errorf("expected no errors, got %v", result.Errors)
 		}
@@ -51,7 +54,7 @@ allow if {
 		bad := `package ghmint
 issuer := "x"
 permissions := {`
-		result := validateRegoFile("policy.rego", []byte(bad), false, testApps)
+		result := validateRegoFile("policy.rego", []byte(bad), false, testApps, "org")
 		if len(result.Errors) == 0 {
 			t.Error("expected syntax error")
 		}
@@ -59,7 +62,7 @@ permissions := {`
 
 	t.Run("wrong package name", func(t *testing.T) {
 		bad := strings.ReplaceAll(validPolicy, "package ghmint", "package other")
-		result := validateRegoFile("policy.rego", []byte(bad), false, testApps)
+		result := validateRegoFile("policy.rego", []byte(bad), false, testApps, "org")
 		if !containsError(result, "package must be") {
 			t.Errorf("expected package error, got %v", result.Errors)
 		}
@@ -67,7 +70,7 @@ permissions := {`
 
 	t.Run("missing issuer", func(t *testing.T) {
 		bad := strings.ReplaceAll(validPolicy, `issuer := "https://token.actions.githubusercontent.com"`, "")
-		result := validateRegoFile("policy.rego", []byte(bad), false, testApps)
+		result := validateRegoFile("policy.rego", []byte(bad), false, testApps, "org")
 		if !containsError(result, `"issuer"`) {
 			t.Errorf("expected missing issuer error, got %v", result.Errors)
 		}
@@ -78,7 +81,7 @@ permissions := {`
 issuer := "https://token.actions.githubusercontent.com"
 permissions := {"contents": "read"}
 `
-		result := validateRegoFile("policy.rego", []byte(bad), false, testApps)
+		result := validateRegoFile("policy.rego", []byte(bad), false, testApps, "org")
 		if !containsError(result, `"allow"`) {
 			t.Errorf("expected missing allow error, got %v", result.Errors)
 		}
@@ -89,7 +92,7 @@ permissions := {"contents": "read"}
 issuer := "https://token.actions.githubusercontent.com"
 allow if { true }
 `
-		result := validateRegoFile("policy.rego", []byte(bad), false, testApps)
+		result := validateRegoFile("policy.rego", []byte(bad), false, testApps, "org")
 		if !containsError(result, `"permissions"`) {
 			t.Errorf("expected missing permissions error, got %v", result.Errors)
 		}
@@ -97,7 +100,7 @@ allow if { true }
 
 	t.Run("unknown permission key", func(t *testing.T) {
 		bad := strings.ReplaceAll(validPolicy, `{"contents": "read"}`, `{"nonexistent": "read"}`)
-		result := validateRegoFile("policy.rego", []byte(bad), false, testApps)
+		result := validateRegoFile("policy.rego", []byte(bad), false, testApps, "org")
 		if !containsError(result, "nonexistent") {
 			t.Errorf("expected unknown permission error, got %v", result.Errors)
 		}
@@ -105,7 +108,7 @@ allow if { true }
 
 	t.Run("invalid permission value", func(t *testing.T) {
 		bad := strings.ReplaceAll(validPolicy, `{"contents": "read"}`, `{"contents": "invalid"}`)
-		result := validateRegoFile("policy.rego", []byte(bad), false, testApps)
+		result := validateRegoFile("policy.rego", []byte(bad), false, testApps, "org")
 		if !containsError(result, "must be one of") {
 			t.Errorf("expected invalid permission value error, got %v", result.Errors)
 		}
@@ -113,7 +116,7 @@ allow if { true }
 
 	t.Run("repositories defined in org/repo scope repo", func(t *testing.T) {
 		bad := validPolicy + "\nrepositories := []"
-		result := validateRegoFile("policy.rego", []byte(bad), true, testApps)
+		result := validateRegoFile("policy.rego", []byte(bad), true, testApps, "org")
 		if !containsError(result, "repositories must not be defined") {
 			t.Errorf("expected repositories error, got %v", result.Errors)
 		}
@@ -121,7 +124,7 @@ allow if { true }
 
 	t.Run("repositories defined in .github repo is allowed", func(t *testing.T) {
 		policy := validPolicy + "\nrepositories := []"
-		result := validateRegoFile("policy.rego", []byte(policy), false, testApps)
+		result := validateRegoFile("policy.rego", []byte(policy), false, testApps, "org")
 		if containsError(result, "repositories") {
 			t.Errorf("expected no repositories error for .github repo, got %v", result.Errors)
 		}
@@ -129,7 +132,7 @@ allow if { true }
 
 	t.Run("multiple valid permissions", func(t *testing.T) {
 		policy := strings.ReplaceAll(validPolicy, `{"contents": "read"}`, `{"contents": "read", "issues": "write", "pull_requests": "read"}`)
-		result := validateRegoFile("policy.rego", []byte(policy), false, testApps)
+		result := validateRegoFile("policy.rego", []byte(policy), false, testApps, "org")
 		if len(result.Errors) != 0 {
 			t.Errorf("expected no errors, got %v", result.Errors)
 		}
@@ -170,7 +173,7 @@ allow if input.repository == "yagihash/app"
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := validateRegoFile("policy.rego", []byte(base+tt.extra), true, testApps)
+			result := validateRegoFile("policy.rego", []byte(base+tt.extra), true, testApps, "org")
 			if tt.wantError == "" {
 				if len(result.Errors) != 0 {
 					t.Errorf("expected no errors, got %v", result.Errors)
@@ -209,7 +212,7 @@ allow if input.repository == "yagihash/app"
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := validateRegoFile("policy.rego", []byte(base+tt.permissions), true, testApps)
+			result := validateRegoFile("policy.rego", []byte(base+tt.permissions), true, testApps, "org")
 			if tt.wantError == "" {
 				if len(result.Errors) != 0 {
 					t.Errorf("expected no errors, got %v", result.Errors)
@@ -240,7 +243,7 @@ func TestValidateRegoFile_DoesNotEvaluate(t *testing.T) {
 
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
-	result := validateRegoFile("policy.rego", []byte(b.String()), true, testApps)
+	result := validateRegoFile("policy.rego", []byte(b.String()), true, testApps, "org")
 	runtime.ReadMemStats(&after)
 
 	if allocated := after.TotalAlloc - before.TotalAlloc; allocated > 64<<20 {
@@ -251,5 +254,148 @@ func TestValidateRegoFile_DoesNotEvaluate(t *testing.T) {
 	}
 	if len(result.Warnings) != 2 {
 		t.Errorf("expected warnings for computed permissions and app, got %v", result.Warnings)
+	}
+}
+
+// A pull request must not be able to keep a validation slot busy. Without the
+// limits of internal/regocaps the files below take from ten seconds to minutes
+// to compile, and the compiler cannot be cancelled.
+func TestValidateRegoFile_Limits(t *testing.T) {
+	const anyLine = -1
+	base := "package ghmint\nissuer := \"x\"\nallow := true\npermissions := {\"contents\": \"read\"}\n"
+	tests := []struct {
+		name     string
+		extra    string
+		want     string
+		wantLine int
+	}{
+		{
+			name:     "comprehensions nested 16 deep",
+			extra:    "x := " + strings.Repeat("[y | y := ", 16) + "1" + strings.Repeat("]", 16) + "\n",
+			want:     "comprehensions are nested 16 deep",
+			wantLine: 5,
+		},
+		{
+			name:  "rule body with 1500 expressions",
+			extra: "x if {" + strings.Repeat("\n\tinput.a == 1", 1500) + "\n}\n",
+			want:  "policy is too large",
+		},
+		{
+			name:     "arrays nested 5000 deep",
+			extra:    "x := " + strings.Repeat("[\n", 5000) + "1" + strings.Repeat("]\n", 5000),
+			want:     "nested too deeply",
+			wantLine: anyLine,
+		},
+		{
+			name:     "a line over the limit",
+			extra:    "x := \"" + strings.Repeat("a", regocaps.MaxLineBytes) + "\"\n",
+			want:     "line is",
+			wantLine: 5,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			start := time.Now()
+			result := validateRegoFile("policy.rego", []byte(base+tt.extra), true, testApps, "org")
+			if d := time.Since(start); d > time.Second {
+				t.Errorf("validation took %s; the limits should reject this before compiling", d)
+			}
+			if len(result.Errors) != 1 || !strings.Contains(result.Errors[0].Message, tt.want) {
+				t.Fatalf("expected one error containing %q, got %v", tt.want, result.Errors)
+			}
+			if got := result.Errors[0].Line; tt.wantLine == anyLine {
+				if got <= 0 {
+					t.Errorf("Line = %d, want the line where the nesting got too deep", got)
+				}
+			} else if got != tt.wantLine {
+				t.Errorf("Line = %d, want %d", got, tt.wantLine)
+			}
+		})
+	}
+}
+
+// A few kilobytes of input can produce thousands of syntax errors.
+func TestValidateRegoFile_SyntaxErrorsAreCapped(t *testing.T) {
+	var b strings.Builder
+	b.WriteString("package ghmint\nx := ")
+	for i := range 5000 {
+		if i%100 == 99 {
+			b.WriteString("\n")
+		}
+		b.WriteString(`"a" `)
+	}
+	b.WriteString("\n")
+
+	result := validateRegoFile("policy.rego", []byte(b.String()), true, testApps, "org")
+	if len(result.Errors) != maxParseFindings+1 {
+		t.Fatalf("expected %d errors, got %d", maxParseFindings+1, len(result.Errors))
+	}
+	if last := result.Errors[maxParseFindings].Message; !strings.Contains(last, "more syntax errors are not shown") {
+		t.Errorf("unexpected last error: %s", last)
+	}
+}
+
+func TestValidateRegoFile_Repositories(t *testing.T) {
+	base := `package ghmint
+
+issuer := "https://token.actions.githubusercontent.com"
+permissions := {"contents": "read"}
+allow if input.repository == "org/app"
+`
+	tests := []struct {
+		name        string
+		rule        string
+		wantError   string
+		wantWarning bool
+	}{
+		{name: "all", rule: `repositories := []`},
+		{name: "listed", rule: `repositories := ["org/a", "ORG/b"]`},
+		{name: "conditional empty", rule: `repositories := [] if input.x`, wantError: "issues no token"},
+		{name: "default empty", rule: "default repositories := []\nrepositories := [\"org/a\"] if input.x", wantError: "issues no token"},
+		{name: "not an array", rule: `repositories := "org/a"`, wantError: "must be an array"},
+		{name: "no owner", rule: `repositories := ["noslash"]`, wantError: "owner/repo format"},
+		{name: "not a string", rule: `repositories := [1]`, wantError: "owner/repo format"},
+		{name: "another owner", rule: `repositories := ["other/a"]`, wantError: `does not belong to "org"`},
+		{name: "computed", rule: `repositories := [r | some r in input.repos]`, wantWarning: true},
+		{name: "partial", rule: `repositories contains "org/a" if input.x`, wantWarning: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := validateRegoFile("policy.rego", []byte(base+tt.rule+"\n"), false, testApps, "org")
+			if tt.wantError == "" && len(result.Errors) != 0 || tt.wantError != "" && !containsError(result, tt.wantError) {
+				t.Errorf("errors = %v, want %q", result.Errors, tt.wantError)
+			}
+			if tt.wantWarning != (len(result.Warnings) > 0) {
+				t.Errorf("warnings = %v, want any: %v", result.Warnings, tt.wantWarning)
+			}
+		})
+	}
+}
+
+// What the runtime always denies has to fail the check too.
+func TestValidateRegoFile_Types(t *testing.T) {
+	const issuer, permissions, allow = "issuer := \"x\"\n", "permissions := {\"contents\": \"read\"}\n", "allow if input.x\n"
+	tests := []struct {
+		name        string
+		policy      string
+		wantError   string
+		wantWarning bool
+	}{
+		{name: "issuer", policy: "issuer := 1\n" + permissions + allow, wantError: "issuer must be a string"},
+		{name: "allow", policy: issuer + permissions + "allow := \"yes\"\n", wantError: "allow must be a boolean"},
+		{name: "allow with a default", policy: issuer + permissions + "default allow := false\n" + allow},
+		{name: "empty permissions", policy: issuer + "permissions := {}\n" + allow, wantError: "permissions is empty"},
+		{name: "empty permissions as a default", policy: issuer + "default permissions := {}\npermissions := {\"contents\": \"read\"} if input.x\n" + allow, wantWarning: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := validateRegoFile("policy.rego", []byte("package ghmint\n"+tt.policy), true, testApps, "org")
+			if tt.wantError == "" && len(result.Errors) != 0 || tt.wantError != "" && !containsError(result, tt.wantError) {
+				t.Errorf("errors = %v, want %q", result.Errors, tt.wantError)
+			}
+			if tt.wantWarning != (len(result.Warnings) > 0) {
+				t.Errorf("warnings = %v, want any: %v", result.Warnings, tt.wantWarning)
+			}
+		})
 	}
 }

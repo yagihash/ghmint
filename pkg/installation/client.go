@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/yagihash/ghmint/internal/ghlimit"
 	"github.com/yagihash/ghmint/pkg/signer"
 )
 
@@ -58,6 +59,9 @@ type Client struct {
 	signer     signer.Signer
 	httpClient *http.Client
 	cache      *cache
+	// lookups is closed while GitHub refuses installation lookups because of
+	// the App's own rate limit, which all owners share (hence one key).
+	lookups ghlimit.Gate
 	// tokenPermissions restricts the token returned by TokenForOwner.
 	// nil requests every permission the App has.
 	tokenPermissions map[string]string
@@ -108,12 +112,22 @@ func (c *Client) TokenForOwner(ctx context.Context, owner string) (string, error
 		return "", fmt.Errorf("sign jwt: %w", err)
 	}
 
-	id, err := c.resolveInstallationID(ctx, jwt, owner)
+	id, cached, err := c.resolveInstallationID(ctx, jwt, owner)
 	if err != nil {
 		return "", fmt.Errorf("get installation id: %w", err)
 	}
 
 	token, expiresAt, err := c.installationToken(ctx, jwt, id)
+	if cached && IsNotFound(err) {
+		// The cached installation is gone. Reinstalling the App gives it a
+		// new ID, so look it up once more before giving up.
+		c.cache.forgetInstallID(owner, id)
+		id, _, err = c.resolveInstallationID(ctx, jwt, owner)
+		if err != nil {
+			return "", fmt.Errorf("get installation id: %w", err)
+		}
+		token, expiresAt, err = c.installationToken(ctx, jwt, id)
+	}
 	if err != nil {
 		return "", fmt.Errorf("get installation token: %w", err)
 	}
@@ -121,10 +135,25 @@ func (c *Client) TokenForOwner(ctx context.Context, owner string) (string, error
 	return token, nil
 }
 
+// InvalidateToken drops a token that TokenForOwner returned and GitHub then
+// rejected with 401, which happens before the token expires when the App is
+// uninstalled. The next TokenForOwner call looks the installation up again.
+// It does nothing when another token has been cached for owner since.
+func (c *Client) InvalidateToken(owner, token string) {
+	c.cache.forgetToken(owner, token)
+}
+
 // IssueToken issues a GitHub App Installation Access Token scoped to the given
 // permissions and repositories. Unlike TokenForOwner, results are not cached
 // because the token is specific to the requested permissions.
+//
+// permissions must not be empty: GitHub takes a request without permissions
+// as a request for all the App has. Empty repositories, on the other hand,
+// mean every repository the installation can access.
 func (c *Client) IssueToken(ctx context.Context, owner string, permissions map[string]string, repositories []string) (IssueResult, error) {
+	if len(permissions) == 0 {
+		return IssueResult{}, errors.New("permissions must not be empty")
+	}
 	for _, r := range repositories {
 		repoOwner, name, found := strings.Cut(r, "/")
 		if !found || name == "" {
@@ -164,24 +193,24 @@ func (c *Client) IssueToken(ctx context.Context, owner string, permissions map[s
 }
 
 // resolveInstallationID returns the installation ID for owner, from cache
-// when possible. A 404 is remembered briefly so repeated requests for an
+// when possible, and whether it came from there. A 404 is remembered briefly so repeated requests for an
 // owner without an installation do not each reach GitHub.
-func (c *Client) resolveInstallationID(ctx context.Context, jwt, owner string) (int64, error) {
+func (c *Client) resolveInstallationID(ctx context.Context, jwt, owner string) (id int64, cached bool, err error) {
 	if id, ok := c.cache.getInstallID(owner); ok {
-		return id, nil
+		return id, true, nil
 	}
 	if c.cache.isNotFound(owner) {
-		return 0, &APIError{StatusCode: http.StatusNotFound, Message: "no installation for owner (cached)"}
+		return 0, false, &APIError{StatusCode: http.StatusNotFound, Message: "no installation for owner (cached)"}
 	}
-	id, err := c.installationID(ctx, jwt, owner)
+	id, err = c.installationID(ctx, jwt, owner)
 	if err != nil {
 		if IsNotFound(err) {
 			c.cache.setNotFound(owner)
 		}
-		return 0, err
+		return 0, false, err
 	}
 	c.cache.setInstallID(owner, id)
-	return id, nil
+	return id, false, nil
 }
 
 // signJWT returns a signed App JWT, reusing a cached one until it is close
@@ -213,6 +242,13 @@ func (c *Client) signJWT(ctx context.Context) (string, error) {
 }
 
 func (c *Client) installationID(ctx context.Context, jwt, owner string) (int64, error) {
+	if until, closed := c.lookups.Closed("", time.Now()); closed {
+		return 0, &APIError{
+			StatusCode: http.StatusTooManyRequests,
+			Message:    "rate limit of the App is used up; not calling github until " + until.UTC().Format(time.RFC3339),
+		}
+	}
+
 	reqURL := fmt.Sprintf("https://api.github.com/users/%s/installation", url.PathEscape(owner))
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
 	if err != nil {
@@ -228,6 +264,10 @@ func (c *Client) installationID(ctx context.Context, jwt, owner string) (int64, 
 
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyBytes))
+		now := time.Now()
+		if until, limited := ghlimit.PausedUntil(resp.StatusCode, resp.Header, string(body), now); limited {
+			c.lookups.Close("", until, now)
+		}
 		return 0, &APIError{StatusCode: resp.StatusCode, Message: string(body)}
 	}
 
@@ -349,7 +389,9 @@ func (c *Client) issueToken(ctx context.Context, jwt string, installID int64, pe
 	if err != nil {
 		return IssueResult{}, fmt.Errorf("parse expires_at: %w", err)
 	}
-	var repos []string
+	// Not nil, so that a token for all repositories, for which GitHub lists
+	// none, is reported as [] and not as null.
+	repos := make([]string, 0, len(result.Repositories))
 	for _, r := range result.Repositories {
 		repos = append(repos, r.FullName)
 	}

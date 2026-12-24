@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/yagihash/ghmint/internal/ghlimit"
 	"github.com/yagihash/ghmint/internal/regocaps"
 	"github.com/yagihash/ghmint/pkg/installation"
 	"github.com/yagihash/ghmint/pkg/policystore"
@@ -22,12 +23,22 @@ const (
 	maxErrorBodyBytes    = 512 * 1024
 	maxResponseBodyBytes = 1 * 1024 * 1024
 	defaultHTTPTimeout   = 10 * time.Second
+
+	// maxMissesPerOwner is how many lookups a minute may end in "no such
+	// policy" for one owner. Beyond it, only policies that are known to exist
+	// are looked up, so that guessed names cannot use up the installation's
+	// rate limit (5,000 requests an hour at the least).
+	maxMissesPerOwner = 20
+	missWindow        = time.Minute
 )
 
 // errPolicyNotFound marks a 404 from the Contents API so Fetch can remember it.
 var errPolicyNotFound = errors.New("policy file not found")
 
-var validPolicy = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
+// errTokenRejected marks a 401 from the Contents API so Fetch can retry with
+// a new token.
+var errTokenRejected = errors.New("installation token rejected")
+
 var validScope = regexp.MustCompile(`^[a-zA-Z0-9_.-]+(/[a-zA-Z0-9_.-]+)?$`)
 
 // isValidScope reports whether scope is safe to place in a GitHub API URL
@@ -66,6 +77,8 @@ type RepoPolicyStore struct {
 	installClient *installation.Client
 	httpClient    *http.Client
 	cache         *policyCache
+	limited       ghlimit.Gate    // owners whose rate limit is used up
+	misses        *ghlimit.Budget // lookups that found no policy, by owner
 }
 
 // NewRepoPolicyStore creates a RepoPolicyStore using the provided installation.Client for auth.
@@ -74,6 +87,7 @@ func NewRepoPolicyStore(client *installation.Client, opts ...Option) *RepoPolicy
 		installClient: client,
 		httpClient:    &http.Client{Timeout: defaultHTTPTimeout},
 		cache:         newPolicyCache(),
+		misses:        ghlimit.NewBudget(maxMissesPerOwner, missWindow),
 	}
 	for _, opt := range opts {
 		opt(r)
@@ -85,7 +99,7 @@ func (r *RepoPolicyStore) Fetch(ctx context.Context, scope, policy string) ([]by
 	if !isValidScope(scope) {
 		return nil, fmt.Errorf("invalid scope %q: must match [a-zA-Z0-9_.-]+(/[a-zA-Z0-9_.-]+)?, must not contain \"..\", and no segment may be \".\"", scope)
 	}
-	if !validPolicy.MatchString(policy) {
+	if !regocaps.ValidPolicyName(policy) {
 		return nil, fmt.Errorf("invalid policy name %q: must match [a-zA-Z0-9_-]+", policy)
 	}
 
@@ -97,29 +111,43 @@ func (r *RepoPolicyStore) Fetch(ctx context.Context, scope, policy string) ([]by
 		repo = scope + "/.github"
 	}
 
-	path := fmt.Sprintf(".github/ghmint/%s.rego", policy)
+	path := regocaps.PolicyPath(policy)
 	// GitHub owner and repository names are case-insensitive, so normalize
 	// them to keep one cache entry per repository.
 	cacheKey := strings.ToLower(repo) + ":" + path
 
-	if cached, ok := r.cache.get(cacheKey); ok {
-		return cached.content, cached.err
+	if content, err, ok := r.cache.get(cacheKey); ok {
+		return content, err
 	}
 
 	owner, _, _ := strings.Cut(repo, "/")
-	token, err := r.installClient.TokenForOwner(ctx, owner)
+	now := time.Now()
+	if until, closed := r.limited.Closed(owner, now); closed {
+		return nil, fmt.Errorf("%w: rate limit of the installation on %s is used up; not calling github until %s",
+			policystore.ErrUpstream, owner, until.UTC().Format(time.RFC3339))
+	}
+	if r.misses.Exhausted(owner, now) && !r.cache.isKnown(cacheKey) {
+		return nil, fmt.Errorf("too many lookups of missing policies for %s: only policies fetched before are looked up for now", owner)
+	}
+
+	token, err := r.token(ctx, owner)
 	if err != nil {
-		// A 404 means the App is not installed on this owner. Callers choose
-		// the owner, so that is a property of the request, not an outage.
-		if installation.IsNotFound(err) {
-			return nil, fmt.Errorf("get installation token: %w", err)
-		}
-		return nil, fmt.Errorf("get installation token: %w: %w", policystore.ErrUpstream, err)
+		return nil, err
 	}
 
 	content, err := r.getFileContent(ctx, token, repo, path)
+	if errors.Is(err, errTokenRejected) {
+		// The cached token was revoked: the App was uninstalled, and maybe
+		// installed again. Try once with a new one.
+		r.installClient.InvalidateToken(owner, token)
+		if token, err = r.token(ctx, owner); err != nil {
+			return nil, err
+		}
+		content, err = r.getFileContent(ctx, token, repo, path)
+	}
 	if err != nil {
 		if errors.Is(err, errPolicyNotFound) {
+			r.misses.Spend(owner, time.Now())
 			r.cache.setNotFound(cacheKey, err)
 		}
 		return nil, err
@@ -130,6 +158,20 @@ func (r *RepoPolicyStore) Fetch(ctx context.Context, scope, policy string) ([]by
 
 	r.cache.set(cacheKey, content)
 	return content, nil
+}
+
+// token returns the installation token for the store's own calls on owner.
+func (r *RepoPolicyStore) token(ctx context.Context, owner string) (string, error) {
+	token, err := r.installClient.TokenForOwner(ctx, owner)
+	if err != nil {
+		// A 404 means the App is not installed on this owner. Callers choose
+		// the owner, so that is a property of the request, not an outage.
+		if installation.IsNotFound(err) {
+			return "", fmt.Errorf("get installation token: %w", err)
+		}
+		return "", fmt.Errorf("get installation token: %w: %w", policystore.ErrUpstream, err)
+	}
+	return token, nil
 }
 
 func (r *RepoPolicyStore) getFileContent(ctx context.Context, token, repo, path string) ([]byte, error) {
@@ -163,6 +205,18 @@ func (r *RepoPolicyStore) getFileContent(ctx context.Context, token, repo, path 
 		}
 		if resp.StatusCode == http.StatusNotFound {
 			return nil, fmt.Errorf("github api returned %d: %w: %s", resp.StatusCode, errPolicyNotFound, string(body))
+		}
+		now := time.Now()
+		if until, limited := ghlimit.PausedUntil(resp.StatusCode, resp.Header, string(body), now); limited {
+			r.limited.Close(ownerName, until, now)
+		}
+		switch resp.StatusCode {
+		case http.StatusUnauthorized:
+			return nil, fmt.Errorf("github api returned %d: %w: %w: %s", resp.StatusCode, policystore.ErrUpstream, errTokenRejected, string(body))
+		case http.StatusForbidden, http.StatusTooManyRequests:
+			// A used-up rate limit, or an App without the permission it needs.
+			// Neither says anything about the policy.
+			return nil, fmt.Errorf("github api returned %d: %w: %s", resp.StatusCode, policystore.ErrUpstream, string(body))
 		}
 		return nil, fmt.Errorf("github api returned %d: %s", resp.StatusCode, string(body))
 	}

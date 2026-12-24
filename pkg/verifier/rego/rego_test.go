@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/yagihash/ghmint/pkg/policystore"
 	"github.com/yagihash/ghmint/pkg/verifier"
@@ -281,5 +283,113 @@ func TestVerify_App(t *testing.T) {
 				t.Errorf("App = %q, want %q", res.App, tt.wantApp)
 			}
 		})
+	}
+}
+
+// The evaluation timeout does not cover compilation, which cannot be
+// cancelled. Without the limits of internal/regocaps the first policy below
+// takes about ten seconds to compile and is then evaluated successfully.
+func TestVerify_PolicyOverLimits(t *testing.T) {
+	tests := map[string]string{
+		"comprehensions nested 16 deep":   "x := " + strings.Repeat("[y | y := ", 16) + "1" + strings.Repeat("]", 16),
+		"rule body with 1500 expressions": "x if {" + strings.Repeat("\n\tinput.a == 1", 1500) + "\n}",
+		"a line of 5000 bytes":            "x := \"" + strings.Repeat("a", 5000) + "\"",
+		"arrays nested 5000 deep":         "x := " + strings.Repeat("[\n", 5000) + "1" + strings.Repeat("]\n", 5000),
+	}
+	for name, extra := range tests {
+		t.Run(name, func(t *testing.T) {
+			v := rego.New(&staticPolicyStore{content: policy(basePolicy + "\n" + extra + "\n")})
+			start := time.Now()
+			_, err := v.Verify(context.Background(), claims(issuer), "org/repo", "policy")
+			if d := time.Since(start); d > time.Second {
+				t.Errorf("Verify took %s; the limits should reject this before compiling", d)
+			}
+			assertDenialError(t, err)
+		})
+	}
+}
+
+// The reason goes to the server log. A file with thousands of syntax errors
+// must not turn into megabytes of log.
+func TestVerify_SyntaxErrorReasonIsBounded(t *testing.T) {
+	var b strings.Builder
+	b.WriteString("x := ")
+	for i := range 5000 {
+		if i%100 == 99 {
+			b.WriteString("\n")
+		}
+		b.WriteString(`"a" `)
+	}
+	b.WriteString("\n")
+
+	v := rego.New(&staticPolicyStore{content: policy(b.String())})
+	_, err := v.Verify(context.Background(), claims(issuer), "org/repo", "policy")
+	denial, ok := errors.AsType[*verifier.DenialError](err)
+	if !ok {
+		t.Fatalf("expected *verifier.DenialError, got %T: %v", err, err)
+	}
+	if len(denial.Reason) > 1024 {
+		t.Errorf("reason is %d bytes", len(denial.Reason))
+	}
+	if !strings.Contains(denial.Reason, "policy.rego:") {
+		t.Errorf("reason should say where the first error is: %s", denial.Reason)
+	}
+}
+
+// An empty list grants every repository only when the policy says so in as
+// many words. Any other way to end up with one is a denial.
+func TestVerify_EmptyRepositories(t *testing.T) {
+	tests := []struct {
+		name    string
+		rule    string
+		wantAll bool
+	}{
+		{"written with :=", `repositories := []`, true},
+		{"written with =", `repositories = []`, true},
+		{"condition", `repositories := [] if input.iss`, false},
+		{"literal true body", `repositories := [] if { input.iss; true }`, false},
+		{"default", "default repositories := []\nrepositories := [\"org/a\"] if input.missing", false},
+		{"only a default", `default repositories := []`, false},
+		{"else", `repositories := ["org/a"] if { input.missing } else := []`, false},
+		{"two rules", "repositories := []\nrepositories := [] if input.iss", false},
+		{"filter", `repositories := [r | some r in ["org/a"]; r == input.missing]`, false},
+		{"partial set", `repositories contains "org/a" if input.missing`, false},
+		{"empty set", `repositories := set()`, false},
+		{"other rule", "none := []\nrepositories := none", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			store := &staticPolicyStore{content: policy(`issuer := "https://a.example"
+permissions := {"contents": "read"}
+allow := true
+` + tt.rule)}
+			res, err := rego.New(store).Verify(context.Background(), claims(issuer), "org", "policy")
+			if !tt.wantAll {
+				assertDenialError(t, err)
+				if !strings.Contains(err.Error(), "empty list") {
+					t.Errorf("reason = %q", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if len(res.Repositories) != 0 {
+				t.Errorf("repositories = %v, want none listed", res.Repositories)
+			}
+		})
+	}
+}
+
+func TestVerify_SetOperators(t *testing.T) {
+	store := &staticPolicyStore{content: policy(`issuer := "https://a.example"
+permissions := {"contents": "read"}
+allow if {
+	({"a"} | {"b"}) == {"a", "b"}
+	({"a", "b"} & {"b"}) == {"b"}
+	({"a", "b"} - {"b"}) == {"a"}
+}`)}
+	if _, err := rego.New(store).Verify(context.Background(), claims(issuer), "org/repo", "policy"); err != nil {
+		t.Errorf("unexpected error: %v", err)
 	}
 }
