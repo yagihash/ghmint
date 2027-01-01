@@ -12,7 +12,7 @@ concurrency:
 
 jobs:
   changes:
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.PUMI_SMALL_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 5
     permissions:
       contents: read
@@ -51,7 +51,7 @@ jobs:
   check-actions-security:
     needs: changes
     if: needs.changes.outputs.workflows == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.PUMI_SMALL_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 15
     permissions:
       contents: read
@@ -61,6 +61,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      # arbitre skips the scripts of `run:` without a shellcheck on the PATH: fail here instead.
+      - run: shellcheck --version
 
       - uses: yagihash/actions/check-actions-security@7af1ae39acf668cef89d822e34d72fa184db3344 # v0.4.0
 
@@ -87,7 +90,7 @@ jobs:
   ci-ok:
     if: always()
     needs: [changes, check-actions-security, test]
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.PUMI_SMALL_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 5
     permissions: {}
     steps:
